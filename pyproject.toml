@@ -54,10 +54,15 @@ unboundcode = "unboundcode.cli:app"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.hatch.build]
+# The dashboard export is generated before packaging and shipped in the wheel.
+# It is gitignored, so list it as an artifact for the sdist.
+artifacts = ["src/unboundcode/web/static/**"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/unboundcode"]
-# The dashboard export is generated before packaging and shipped in the wheel.
-artifacts = ["src/unboundcode/web/static/**"]
+# The export is gitignored, so select it explicitly for the wheel.
+include = ["src/unboundcode/web/static/**"]
 
 [tool.ruff]
 line-length = 100

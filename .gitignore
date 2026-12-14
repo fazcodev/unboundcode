@@ -52,9 +52,8 @@ web-ui/.next/
 web-ui/out/
 web-ui/.turbo/
 
-# Bundled static files (contents built by CI, but keep the directory)
-src/unboundcode/web/static/*
-!src/unboundcode/web/static/.gitkeep
+# Bundled static files (built before packaging, pulled in by force-include)
+src/unboundcode/web/static/
 
 # Local scratch: audit logs, probes, plan/todo notes, skill installs
 agent_audit*.log
