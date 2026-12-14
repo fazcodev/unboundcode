@@ -1,0 +1,8 @@
+{
+  "model": "openrouter/meta/muse-ember-1.1:free",
+  "case": "update",
+  "prompt_tokens": 208,
+  "completion_tokens": 1084,
+  "latency_ms": 5109,
+  "raw": "{\"decisions\": [{\"index\": 0, \"action\": \"UPDATE\", \"target_id\": 1, \"confidence\": 0.85}]}"
+}

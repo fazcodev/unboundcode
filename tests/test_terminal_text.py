@@ -1,0 +1,69 @@
+"""Click-to-caret mapping uses the same wrapping as the rendered prompt."""
+
+from __future__ import annotations
+
+from unboundcode.agent.terminal_text import (
+    block_row,
+    caret_cell,
+    clamp_index,
+    index_at_cell,
+)
+
+PREFIX = "You › "
+
+
+def test_caret_starts_after_the_prompt_prefix() -> None:
+    assert caret_cell("abc", 0, prefix=PREFIX, width=80) == (0, 6)
+    assert caret_cell("abc", 3, prefix=PREFIX, width=80) == (0, 9)
+
+
+def test_clicking_the_prefix_goes_to_the_start() -> None:
+    assert index_at_cell("hello world", 0, 0, prefix=PREFIX, width=80) == 0
+    assert index_at_cell("hello world", 0, 6, prefix=PREFIX, width=80) == 0
+
+
+def test_clicking_inside_the_text_finds_the_character() -> None:
+    text = "hello world"
+    for index in range(len(text) + 1):
+        row, column = caret_cell(text, index, prefix=PREFIX, width=80)
+        assert index_at_cell(text, row, column, prefix=PREFIX, width=80) == index
+
+
+def test_clicking_past_the_end_puts_the_caret_at_the_end() -> None:
+    text = "short"
+    assert index_at_cell(text, 0, 79, prefix=PREFIX, width=80) == len(text)
+
+
+def test_wrapped_text_round_trips_a_caret() -> None:
+    text = "alpha beta gamma delta epsilon zeta eta theta"
+    for index in range(len(text) + 1):
+        row, column = caret_cell(text, index, prefix=PREFIX, width=20)
+        nearest = index_at_cell(text, row, column, prefix=PREFIX, width=20)
+        # Wrapped cells can be shared by two indices; the mapping must stay
+        # within one character of the caret the user aimed at.
+        assert abs(nearest - index) <= 1
+
+
+def test_single_line_click_clamps_to_the_draft() -> None:
+    assert clamp_index("hello", 0, prefix_cells=16) == 0
+    assert clamp_index("hello", 19, prefix_cells=16) == 3
+    assert clamp_index("hello", 99, prefix_cells=16) == 5
+
+
+def test_block_row_anchors_on_the_cursor_line() -> None:
+    # A three-row block ends on row 10, so row 8 is its first row.
+    assert block_row(10, 10, 3) == 2
+    assert block_row(8, 10, 3) == 0
+
+
+def test_block_row_tolerates_a_cursor_one_past_the_block() -> None:
+    # Some hosts leave the cursor on the line after the live render, so a
+    # click on the block's last row would fall one row above its top. The
+    # shifted anchor still lands inside the block.
+    assert block_row(8, 11, 3) == 0
+    assert block_row(11, 11, 3) == 2
+
+
+def test_block_row_needs_a_cursor_position() -> None:
+    assert block_row(10, None, 3) is None
+    assert block_row(10, 10, 0) is None

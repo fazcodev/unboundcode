@@ -1,0 +1,81 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.venv/
+pip-log.txt
+pip-delete-this-directory.txt
+.tox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.log
+.git
+.mypy_cache/
+.pytest_cache/
+.hypotheses/
+
+# Distribution / Packaging
+dist/
+build/
+*.egg-info/
+
+# UnboundCode Specific
+.gemini/
+.unboundcode/
+browser_recordings/
+site_data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Environment Variables
+.env
+.env.*
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Web UI
+web-ui/node_modules/
+web-ui/.next/
+web-ui/out/
+web-ui/.turbo/
+
+# Bundled static files (contents built by CI, but keep the directory)
+src/unboundcode/web/static/*
+!src/unboundcode/web/static/.gitkeep
+
+# Local scratch: audit logs, probes, plan/todo notes, skill installs
+agent_audit*.log
+_build.log
+_scenarioB3.log
+_final_tools_out.txt
+_merge_probe.txt
+_or_models.json
+_probe_merge.py
+_run_swarm_test.py
+probe_*_tmp.py
+verify_bucket_a_tmp.py
+todo.txt
+UNBOUNDCODE-*.md
+skills-lock.json
+.agents/
+swarm-mini-test/
+web-ui/$null
+
+# Parity fixture files that the fixture's own ignore rules would hide
+!tests/fixtures/tools/repo/ignored.txt
+!tests/fixtures/tools/repo/ignored_dir/
+!tests/fixtures/tools/repo/ignored_dir/c.py
+!tests/fixtures/tools/repo/.env

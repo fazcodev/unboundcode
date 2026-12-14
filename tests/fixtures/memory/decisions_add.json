@@ -1,0 +1,8 @@
+{
+  "model": "openrouter/meta/muse-ember-1.1:free",
+  "case": "add",
+  "prompt_tokens": 229,
+  "completion_tokens": 599,
+  "latency_ms": 2797,
+  "raw": "{\"decisions\": [{\"index\": 0, \"action\": \"ADD\", \"target_id\": null, \"confidence\": 0.98}]}"
+}

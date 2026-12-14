@@ -1,0 +1,107 @@
+[
+  {
+    "name": "add",
+    "candidate": {
+      "type": "fact",
+      "scope": "project",
+      "subject": "test runner",
+      "predicate": null,
+      "content": "The project runs its test suite with pytest -n auto."
+    },
+    "neighbours": [
+      {
+        "subject": "package manager",
+        "content": "The project uses pnpm instead of npm.",
+        "status": "active"
+      },
+      {
+        "subject": "linting",
+        "content": "Ruff enforces a 100 character line limit.",
+        "status": "active"
+      }
+    ],
+    "relation": "new",
+    "target": null
+  },
+  {
+    "name": "update",
+    "candidate": {
+      "type": "fact",
+      "scope": "project",
+      "subject": "test suite",
+      "predicate": null,
+      "content": "The test suite needs --forked on Windows because the native extension cannot be imported twice in one process."
+    },
+    "neighbours": [
+      {
+        "subject": "test suite",
+        "content": "The test suite needs --forked to isolate the native extension.",
+        "status": "active"
+      }
+    ],
+    "relation": "refines",
+    "target": 0
+  },
+  {
+    "name": "supersede",
+    "candidate": {
+      "type": "fact",
+      "scope": "project",
+      "subject": "api base url",
+      "predicate": null,
+      "content": "The API base URL is https://api.example.dev/v2."
+    },
+    "neighbours": [
+      {
+        "subject": "api base url",
+        "content": "The API base URL is https://api.example.dev/v1.",
+        "status": "active"
+      }
+    ],
+    "relation": "replaces",
+    "target": 0
+  },
+  {
+    "name": "noop",
+    "candidate": {
+      "type": "fact",
+      "scope": "project",
+      "subject": "package manager",
+      "predicate": null,
+      "content": "The project uses pnpm instead of npm."
+    },
+    "neighbours": [
+      {
+        "subject": "package manager",
+        "content": "The project uses pnpm instead of npm.",
+        "status": "active"
+      }
+    ],
+    "relation": "same",
+    "target": 0
+  },
+  {
+    "name": "malformed",
+    "candidate": {
+      "type": "fact",
+      "scope": "project",
+      "subject": "ci pipeline",
+      "predicate": null,
+      "content": "The CI pipeline caches pyright output between runs."
+    },
+    "neighbours": [
+      {
+        "subject": "package manager",
+        "content": "The project uses pnpm instead of npm.",
+        "status": "active"
+      },
+      {
+        "subject": "linting",
+        "content": "Ruff enforces a 100 character line limit.",
+        "status": "active"
+      }
+    ],
+    "relation": "new",
+    "target": null
+  }
+]

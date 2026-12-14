@@ -1,0 +1,8 @@
+{
+  "model": "openrouter/meta/muse-ember-1.1:free",
+  "case": "supersede",
+  "prompt_tokens": 202,
+  "completion_tokens": 1037,
+  "latency_ms": 5078,
+  "raw": "{\"decisions\": [{\"index\": 0, \"action\": \"SUPERSEDE\", \"target_id\": 1, \"confidence\": 0.95}]}"
+}

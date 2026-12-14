@@ -1,0 +1,591 @@
+"""Sandbox policy engine for agent execution.
+
+Defines what an agent CAN and CANNOT do at the system level.
+This is the enforcement layer - capabilities define WHAT is allowed,
+policies define HOW it's enforced.
+
+Key concepts:
+- File system boundaries (agent can only touch certain paths)
+- Network boundaries (allowlist/denylist of domains)
+- Execution boundaries (command filtering, timeout enforcement)
+- Resource limits (max file size, max files created, etc.)
+"""
+
+import os
+from dataclasses import dataclass, field
+from enum import Enum
+from fnmatch import fnmatch
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from unboundcode.auth.capabilities import Capability, CapabilitySet
+
+
+class PolicyAction(str, Enum):
+    """What to do when a policy check fails."""
+    DENY = "deny"  # Block the action
+    WARN = "warn"  # Allow but log a warning
+    ASK = "ask"  # Ask the user
+    ALLOW = "allow"  # Allow silently
+
+
+class PolicyViolation(Exception):
+    """Raised when an action violates a sandbox policy."""
+
+    def __init__(self, message: str, capability: Capability | None = None, context: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.capability = capability
+        self.context = context or {}
+
+
+@dataclass
+class SandboxPolicy:
+    """Defines the sandbox boundaries for an agent.
+
+    This is the security perimeter. Everything the agent does
+    must pass through this policy.
+    """
+
+    # File system boundaries
+    allowed_paths: list[str] = field(default_factory=list)  # Allowed root directories
+    denied_paths: list[str] = field(default_factory=lambda: [
+        "~/.ssh/*",
+        "~/.gnupg/*",
+        "~/.aws/*",
+        "~/.config/gcloud/*",
+        "~/.config/gh/*",
+        "~/.docker/*",
+        "~/.kube/*",
+        # UnboundCode's own credential stores (provider keys, auth blobs,
+        # MCP confirmations, hook trust). The agent must never read these
+        # back through a file tool; the app itself accesses them directly.
+        "~/.unboundcode/auth/*",
+        "~/.unboundcode/mcp_confirmations.json",
+        "~/.unboundcode/hook_trust.json",
+        "**/credentials*",
+        "**/.env",
+        "**/.env.*",
+        "**/secret*",
+        "**/*.pem",
+        "**/*.key",
+        "**/id_rsa*",
+        "**/id_ed25519*",
+        "**/.git/config",
+    ])
+
+    # Network boundaries
+    allowed_domains: list[str] = field(
+        default_factory=list)  # Empty = all allowed
+    denied_domains: list[str] = field(default_factory=lambda: [
+        "*.internal",
+        "localhost",
+        "127.0.0.1",
+        "metadata.google.internal",
+        "169.254.169.254",  # AWS metadata service
+    ])
+
+    # Execution boundaries
+    allowed_commands: list[str] = field(
+        default_factory=list)  # Empty = all allowed
+    denied_commands: list[str] = field(default_factory=lambda: [
+        "rm -rf /*",
+        "rm -rf /",
+        "mkfs*",
+        "dd if=/dev/*",
+        ":(){:|:&};:",  # Fork bomb
+        "chmod 777 /*",
+        "curl * | bash",
+        "wget * | bash",
+        "sudo *",
+        "su *",
+    ])
+
+    # Resource limits
+    max_file_size_bytes: int = 10 * 1024 * 1024  # 10MB
+    max_files_created: int = 100
+    max_output_size_bytes: int = 1024 * 1024  # 1MB
+    exec_timeout_seconds: int = 120
+    max_concurrent_processes: int = 5
+    max_memory_entries: int = 10000
+
+    # Behavioral limits
+    max_iterations: int = 100
+    max_tool_calls_per_turn: int = 20
+    max_cost_usd: float = 50.0
+
+    files_created_count: int = 0
+    current_concurrent_processes: int = 0
+
+    @classmethod
+    def for_profile(cls, profile: str) -> "SandboxPolicy":
+        """Create a policy from a named profile.
+
+        Profiles:
+        - strict: Very limited. Good for untrusted tasks.
+        - standard: Reasonable defaults. Good for development.
+        - permissive: Few restrictions. For trusted operators.
+        """
+        if profile == "strict":
+            return cls(
+                allowed_commands=["ls*", "cat*", "grep*",
+                                  "find*", "echo*", "python*", "node*", "npm*"],
+                max_file_size_bytes=1024 * 1024,  # 1MB
+                max_files_created=10,
+                exec_timeout_seconds=30,
+                max_iterations=20,
+                max_cost_usd=5.0,
+            )
+        elif profile == "permissive":
+            return cls(
+                denied_paths=["~/.ssh/*", "~/.gnupg/*"],  # Minimal denials
+                denied_commands=["rm -rf /*", "rm -rf /",
+                                 "mkfs*"],  # Minimal denials
+                max_file_size_bytes=100 * 1024 * 1024,  # 100MB
+                max_files_created=1000,
+                exec_timeout_seconds=600,
+                max_iterations=200,
+                max_cost_usd=200.0,
+            )
+        else:  # "standard"
+            return cls()  # Defaults are standard profile
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: Any,
+        profile: str | None = None,
+        project_path: str | Path | None = None,
+    ) -> "SandboxPolicy":
+        """Build a policy that includes the user's configured deny lists.
+
+        Without this, `security.denied_paths`, `denied_commands`, and
+        `denied_domains` were parsed but never enforced.
+
+        Path rules merge global + per-project: ``whitelist.paths`` and
+        ``security.denied_paths`` apply everywhere; the entry keyed by
+        ``project_key(project_path)`` under ``whitelist.projects`` applies
+        only to sessions launched in that project. Deny lists are additive
+        (built-ins + global + project); allow lists union (global +
+        project), and an empty union keeps the launch-directory fallback.
+
+        Domain rules follow the same merge: ``security.allowed_domains``
+        and ``security.denied_domains`` are global; the per-project entry
+        adds its ``allowed_domains``/``denied_domains``. An empty union of
+        allowed domains means no restriction.
+        """
+        security = getattr(settings, "security", None)
+        security_profile = profile or getattr(security, "profile", "standard")
+        policy = cls.for_profile(security_profile)
+
+        if security is not None:
+            policy.denied_paths = list(policy.denied_paths) + list(security.denied_paths)
+            policy.denied_commands = list(policy.denied_commands) + list(
+                security.denied_commands
+            )
+            policy.denied_domains = list(policy.denied_domains) + list(
+                security.denied_domains
+            )
+            policy.allowed_domains = list(security.allowed_domains or [])
+
+        whitelist = getattr(settings, "whitelist", None)
+        if whitelist is not None:
+            allowed: list[str] = list(whitelist.paths or [])
+            projects = getattr(whitelist, "projects", None) or {}
+            if project_path is not None and projects:
+                from unboundcode.config import project_key
+
+                entry = projects.get(project_key(project_path))
+                if entry is not None:
+                    allowed += [p for p in (entry.paths or []) if p not in allowed]
+                    policy.denied_paths += [
+                        p
+                        for p in (entry.denied_paths or [])
+                        if p not in policy.denied_paths
+                    ]
+                    policy.allowed_domains += [
+                        d
+                        for d in (entry.allowed_domains or [])
+                        if d not in policy.allowed_domains
+                    ]
+                    policy.denied_domains += [
+                        d
+                        for d in (entry.denied_domains or [])
+                        if d not in policy.denied_domains
+                    ]
+            if allowed:
+                policy.allowed_paths = allowed
+
+        return policy
+
+
+def _is_within_root(path: str, root: str) -> bool:
+    """True when ``path`` is the root itself or a descendant of it.
+
+    ``allowed_paths`` holds root directories (for example a project checkout),
+    not just literal file patterns. Without this check a whitelist entry for a
+    directory rejected every file below it.
+    """
+    try:
+        candidate = os.path.normcase(os.path.abspath(path))
+        base = os.path.normcase(os.path.abspath(root))
+    except (OSError, ValueError):
+        return False
+    return candidate == base or candidate.startswith(base + os.sep)
+
+
+class PolicyEngine:
+    """Evaluates actions against sandbox policies.
+
+    This is the central enforcement point. Every tool execution
+    goes through here before being allowed.
+    """
+
+    def __init__(
+        self,
+        capabilities: CapabilitySet,
+        policy: SandboxPolicy | None = None,
+        *,
+        base_path: str | Path | None = None,
+    ):
+        self.capabilities = capabilities
+        self.policy = policy or SandboxPolicy()
+        # Relative tool paths belong to the session root, which can differ
+        # from the process cwd (for example a swarm task worktree).
+        self.base_path = (
+            Path(base_path).expanduser() if base_path is not None else None
+        )
+
+    def check_file_access(self, path: str, write: bool = False) -> tuple[bool, str]:
+        """Check if file access is allowed.
+
+        Args:
+            path: The file path to check.
+            write: Whether this is a write operation.
+
+        Returns:
+            (allowed, reason) tuple.
+        """
+        allowed, reason = self._check_path_boundaries(path)
+        if not allowed:
+            return False, reason
+
+        # Check capability
+        cap = Capability.FILE_WRITE if write else Capability.FILE_READ
+        return self.capabilities.check(cap, path=path)
+
+    def _check_path_boundaries(self, path: str) -> tuple[bool, str]:
+        """Check the deny/allow path lists without a capability check."""
+        candidate = Path(path).expanduser()
+        if not candidate.is_absolute() and self.base_path is not None:
+            candidate = self.base_path / candidate
+        expanded = str(candidate.resolve()).replace("\\", "/")
+        raw = str(path).replace("\\", "/")
+
+        for pattern in self.policy.denied_paths:
+            pattern_expanded = str(Path(pattern).expanduser()).replace("\\", "/")
+            normalized_pattern = str(pattern).replace("\\", "/")
+            if fnmatch(expanded, pattern_expanded) or fnmatch(raw, normalized_pattern):
+                return False, f"Path matches denied pattern: {pattern}"
+
+        if self.policy.allowed_paths:
+            for pattern in self.policy.allowed_paths:
+                pattern_expanded = str(Path(pattern).expanduser()).replace("\\", "/")
+                normalized_pattern = str(pattern).replace("\\", "/")
+                if (
+                    fnmatch(expanded, pattern_expanded)
+                    or fnmatch(raw, normalized_pattern)
+                    or _is_within_root(expanded, pattern_expanded)
+                ):
+                    return True, "Allowed"
+            return False, "Path not in allowed paths"
+
+        return True, "Allowed"
+
+    def check_command(self, command: str) -> tuple[bool, str]:
+        """Check if a command execution is allowed.
+
+        Args:
+            command: The shell command to check.
+
+        Returns:
+            (allowed, reason) tuple.
+        """
+        allowed, reason = self.check_command_denied(command)
+        if not allowed:
+            return False, reason
+
+        # Check capability
+        return self.capabilities.check(Capability.EXEC_SHELL, command=command)
+
+    def check_command_denied(self, command: str) -> tuple[bool, str]:
+        """Check only the command deny/allow lists (no capability check).
+
+        Used by the hook guard, which must respect deny lists without demanding
+        that a hook hold EXEC_SHELL.
+        """
+        cmd_lower = command.strip().lower()
+
+        for pattern in self.policy.denied_commands:
+            if fnmatch(cmd_lower, pattern.lower()):
+                return False, f"Command matches denied pattern: {pattern}"
+
+        if self.policy.allowed_commands:
+            for pattern in self.policy.allowed_commands:
+                if fnmatch(cmd_lower, pattern.lower()):
+                    return True, "Allowed"
+            return False, "Command not in allowed commands"
+
+        return True, "Allowed"
+
+    def check_network(self, url: str) -> tuple[bool, str]:
+        """Check if network access is allowed.
+
+        Args:
+            url: The URL to check.
+
+        Returns:
+            (allowed, reason) tuple.
+        """
+        allowed, reason = self._check_domain_boundaries(url)
+        if not allowed:
+            return False, reason
+
+        # Check capability
+        return self.capabilities.check(Capability.NET_FETCH, url=url)
+
+    def _check_domain_boundaries(self, url: str) -> tuple[bool, str]:
+        """Check the deny/allow domain lists without a capability check."""
+        hostname = urlparse(url).hostname or ""
+
+        for pattern in self.policy.denied_domains:
+            if fnmatch(hostname, pattern):
+                return False, f"Domain matches denied pattern: {pattern}"
+
+        if self.policy.allowed_domains:
+            for pattern in self.policy.allowed_domains:
+                if fnmatch(hostname, pattern):
+                    return True, "Allowed"
+            return False, "Domain not in allowed domains"
+
+        return True, "Allowed"
+
+    def check_resource_limits(self, action: str) -> tuple[bool, str]:
+        """Check resource limits.
+
+        Args:
+            action: The type of resource action ('create_file', 'spawn_process').
+
+        Returns:
+            (allowed, reason) tuple.
+        """
+        if action == "create_file":
+            if self.policy.files_created_count >= self.policy.max_files_created:
+                return False, f"Max files created ({self.policy.max_files_created}) reached"
+            self.policy.files_created_count += 1
+
+        elif action == "spawn_process":
+            if self.policy.current_concurrent_processes >= self.policy.max_concurrent_processes:
+                return False, f"Max concurrent processes ({self.policy.max_concurrent_processes}) reached"
+
+        return True, "Within limits"
+
+    def check(
+        self,
+        capability: Capability,
+        *,
+        path: str | None = None,
+        source: str | None = None,
+        destination: str | None = None,
+        command: str | None = None,
+        url: str | None = None,
+        action: str | None = None,
+    ) -> tuple[bool, str]:
+        """Check an action without recording it.
+
+        Unlike `enforce`, this does not increment scope invocations, so a
+        denied user approval cannot consume a capability's budget.
+        """
+        allowed, reason = self.capabilities.check(
+            capability, path=path, command=command, url=url
+        )
+        if not allowed:
+            return False, reason
+
+        # A move must pass the boundary check at both endpoints, not only the
+        # source it came from.
+        for candidate in (path, source, destination):
+            if not candidate:
+                continue
+            allowed, reason = self._check_path_boundaries(candidate)
+            if not allowed:
+                return False, reason
+
+        if command:
+            allowed, reason = self.check_command_denied(command)
+            if not allowed:
+                return False, reason
+
+        if url:
+            allowed, reason = self._check_domain_boundaries(url)
+            if not allowed:
+                return False, reason
+
+        if action:
+            allowed, reason = self.check_resource_limits(action)
+            if not allowed:
+                return False, reason
+
+        return True, "Allowed"
+
+    def evaluate(
+        self,
+        capabilities: Capability | list[Capability] | tuple[Capability, ...],
+        *,
+        path: str | None = None,
+        source: str | None = None,
+        destination: str | None = None,
+        command: str | None = None,
+        url: str | None = None,
+        action: str | None = None,
+        ask: bool = False,
+    ) -> tuple[PolicyAction, str]:
+        """Evaluate one or more capabilities without recording a use.
+
+        Returns ALLOW, ASK, or DENY and a human-readable reason. ASK is used when
+        the policy itself is satisfied but the caller needs user approval; the
+        permission gate decides that part from settings.
+        """
+        entries = (
+            [capabilities]
+            if isinstance(capabilities, Capability)
+            else list(capabilities)
+        )
+        for capability in entries:
+            allowed, reason = self.check(
+                capability,
+                path=path,
+                source=source,
+                destination=destination,
+                command=command,
+                url=url,
+                action=action,
+            )
+            if not allowed:
+                return PolicyAction.DENY, reason
+        if ask:
+            return PolicyAction.ASK, "Approval required"
+        return PolicyAction.ALLOW, "Allowed"
+
+    def decide(
+        self,
+        capabilities: Capability | list[Capability] | tuple[Capability, ...],
+        *,
+        path: str | None = None,
+        source: str | None = None,
+        destination: str | None = None,
+        command: str | None = None,
+        url: str | None = None,
+        action: str | None = None,
+        ask: bool = False,
+    ) -> PolicyAction:
+        """Return the gate's policy action for one or more capabilities."""
+        return self.evaluate(
+            capabilities,
+            path=path,
+            source=source,
+            destination=destination,
+            command=command,
+            url=url,
+            action=action,
+            ask=ask,
+        )[0]
+
+    def record(
+        self,
+        capability: Capability,
+        *,
+        path: str | None = None,
+        source: str | None = None,
+        destination: str | None = None,
+        command: str | None = None,
+        url: str | None = None,
+    ) -> tuple[bool, str]:
+        """Record a successful capability use for scope and rate limits."""
+        # source/destination are accepted for a move; the scope rules count
+        # the call once, under the primary path.
+        del source, destination
+        return self.capabilities.use(capability, path=path, command=command, url=url)
+
+    def enforce(
+        self,
+        capability: Capability,
+        *,
+        path: str | None = None,
+        command: str | None = None,
+        url: str | None = None,
+        action: str | None = None,
+    ) -> None:
+        """Enforce a policy check, raising PolicyViolation on failure.
+
+        This is the main method tools should call.
+
+        Args:
+            capability: The capability needed.
+            path: File path (for file operations).
+            command: Shell command (for exec operations).
+            url: URL (for network operations).
+            action: Resource action type.
+
+        Raises:
+            PolicyViolation: If the action is not allowed.
+        """
+        # Check capability
+        allowed, reason = self.capabilities.use(
+            capability, path=path, command=command, url=url
+        )
+        if not allowed:
+            raise PolicyViolation(
+                f"Capability denied: {reason}",
+                capability=capability,
+                context={"path": path, "command": command, "url": url},
+            )
+
+        # Check policy-level restrictions
+        if path:
+            write = capability in (Capability.FILE_WRITE,
+                                   Capability.FILE_DELETE)
+            allowed, reason = self.check_file_access(path, write=write)
+            if not allowed:
+                raise PolicyViolation(
+                    f"File access denied: {reason}",
+                    capability=capability,
+                    context={"path": path},
+                )
+
+        if command:
+            allowed, reason = self.check_command(command)
+            if not allowed:
+                raise PolicyViolation(
+                    f"Command denied: {reason}",
+                    capability=capability,
+                    context={"command": command},
+                )
+
+        if url:
+            allowed, reason = self.check_network(url)
+            if not allowed:
+                raise PolicyViolation(
+                    f"Network access denied: {reason}",
+                    capability=capability,
+                    context={"url": url},
+                )
+
+        if action:
+            allowed, reason = self.check_resource_limits(action)
+            if not allowed:
+                raise PolicyViolation(
+                    f"Resource limit: {reason}",
+                    capability=capability,
+                    context={"action": action},
+                )
