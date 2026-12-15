@@ -32,6 +32,8 @@ from unboundcode.messaging import (
     Platform,
     _split_message,
     get_messenger,
+    load_poll_watermark,
+    save_poll_watermark,
 )
 from unboundcode.session_models import current_choice
 
@@ -57,6 +59,12 @@ def _host_alive(record: dict[str, Any]) -> bool:
     when the owner dies, so a reused pid cannot fake it. The pid is kept for
     display only. A record written before the OS lock existed, or by a fake
     store in tests, has no lock file; only then is the pid consulted.
+
+    Audit finding 5: "some process holds the lock" is not proof that *this*
+    host lives. After the terminal dies, the daemon takes the same lock and
+    the stale record looked alive forever, bricking the chat. So compare the
+    lock owner's pid *and* process start time against the identity recorded
+    at attach time; any mismatch means the host is gone.
     """
 
     platform = str(record.get("platform") or "")
@@ -66,7 +74,34 @@ def _host_alive(record: dict[str, Any]) -> bool:
             from unboundcode.service import worker_lock
 
             if path.exists():
-                return worker_lock.current_owner(path) is not None
+                owner = worker_lock.current_owner(path)
+                if owner is None:
+                    return False
+                recorded_pid = int(record.get("host_pid") or 0)
+                recorded_start = record.get("host_started_at")
+                owner_pid = owner.get("pid")
+                owner_start = owner.get("process_started_at")
+                # Audit finding 5: "some process holds the lock" is not proof
+                # that *this* host lives. The recorded start time is the
+                # identity: it separates the attaching process from a later
+                # process that retook the lock (even one that reused the pid).
+                # It is decisive only when both sides recorded one. Records
+                # written before the field existed, and lock owners that
+                # cannot report a start time, fall back to the recorded pid —
+                # and a record with neither field matching a live lock is
+                # treated as alive, because the OS lock itself is held.
+                if recorded_start and owner_start:
+                    if recorded_start == owner_start:
+                        return True
+                    # Start times differ: a different process holds the lock.
+                    # Fall through to the pid check only when the pids also
+                    # match *and* the start-time source is the same process
+                    # reporting for itself (same pid, same start is handled
+                    # above); a reused pid with a new start is a new host.
+                    return False
+                if recorded_pid and owner_pid is not None and recorded_pid != owner_pid:
+                    return False
+                return True
         except Exception:  # noqa: BLE001 - an unreadable lock is not proof of life
             pass
     return _pid_alive(int(record.get("host_pid") or 0))
@@ -186,10 +221,53 @@ class AttachmentStore:
     def _write(self, data: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         restrict_dir_to_owner(self.path.parent)
-        temporary = self.path.with_name(f"{self.path.name}.tmp")
+        # Unique temp name: two processes must not share one temp file while
+        # the store lock (audit finding 10) serializes the real writes.
+        temporary = self.path.with_name(
+            f"{self.path.name}.{os.getpid()}.tmp"
+        )
         temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")
         restrict_to_owner(temporary)
         os.replace(temporary, self.path)
+
+    # ── Inter-process lock (audit finding 10) ─────────────────────────
+
+    def _lock_path(self) -> Path:
+        return self.path.with_name(f"{self.path.name}.lock")
+
+    def _locked_update(self, mutate: Callable[[dict[str, Any]], Any]) -> Any:
+        """Run ``mutate(data)`` under an OS file lock, then write back.
+
+        The store is shared between the daemon and terminal processes; an
+        unlocked read-modify-write let the last writer silently clobber a
+        fresh attach or resurrect a detached record. The lock is held only
+        for the read-modify-write and released even on error.
+        """
+
+        from unboundcode.service import worker_lock
+
+        lock_path = self._lock_path()
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if not worker_lock._try_os_lock(descriptor):  # noqa: SLF001
+                # Another process holds it briefly; wait for it rather than
+                # racing. The critical section is tiny (one small JSON file).
+                for _ in range(200):
+                    time.sleep(0.025)
+                    if worker_lock._try_os_lock(descriptor):  # noqa: SLF001
+                        break
+                else:
+                    raise TimeoutError("attachment store lock is stuck")
+            try:
+                data = self._read()
+                result = mutate(data)
+                self._write(data)
+                return result
+            finally:
+                worker_lock._release_os_lock(descriptor)  # noqa: SLF001
+        finally:
+            os.close(descriptor)
 
     @staticmethod
     def _key(platform: Platform | str, chat_id: str) -> str:
@@ -213,23 +291,26 @@ class AttachmentStore:
             raise ValueError(f"unknown attach profile: {profile}")
         code = "".join(secrets.choice(PAIR_ALPHABET) for _ in range(8))
         current = time.time() if now is None else now
-        data = self._read()
-        # Unused codes are hashes only; drop expired ones so the file does not
-        # accumulate forever.
-        data["codes"] = {
-            digest: entry
-            for digest, entry in data["codes"].items()
-            if isinstance(entry, dict)
-            and float(entry.get("expires_at") or 0) >= current
-        }
-        data["codes"][hashlib.sha256(code.encode()).hexdigest()] = {
-            "platform": platform.value,
-            "profile": profile,
-            "session_key": str(session_key),
-            "expires_at": current + max(30, int(ttl)),
-        }
-        self._write(data)
-        return code
+        digest = hashlib.sha256(code.encode()).hexdigest()
+
+        def _mutate(data: dict[str, Any]) -> str:
+            # Unused codes are hashes only; drop expired ones so the file does
+            # not accumulate forever.
+            data["codes"] = {
+                d: entry
+                for d, entry in data["codes"].items()
+                if isinstance(entry, dict)
+                and float(entry.get("expires_at") or 0) >= current
+            }
+            data["codes"][digest] = {
+                "platform": platform.value,
+                "profile": profile,
+                "session_key": str(session_key),
+                "expires_at": current + max(30, int(ttl)),
+            }
+            return code
+
+        return self._locked_update(_mutate)
 
     def consume_code(
         self,
@@ -247,41 +328,53 @@ class AttachmentStore:
         """
 
         now = time.time() if now is None else now
-        data = self._read()
         digest = hashlib.sha256(str(code or "").strip().upper().encode()).hexdigest()
-        entry = data["codes"].get(digest)
-        if not isinstance(entry, dict):
-            return None
-        if str(entry.get("platform")) != platform.value:
-            return None
-        if float(entry.get("expires_at") or 0) < now:
-            data["codes"].pop(digest, None)
-            self._write(data)
-            return None
         if not is_private_chat(platform, chat_id, sender_id):
             return None
-        data["codes"].pop(digest, None)
-        # A new attach replaces this session's old attachment, including a move
-        # to a different chat (plan D1).
-        for existing_key, existing in list(data["attachments"].items()):
-            if (
-                existing_key == self._key(platform, chat_id)
-                or str(existing.get("session_key")) == str(entry.get("session_key"))
-            ):
-                data["attachments"].pop(existing_key, None)
-        record = {
-            "platform": platform.value,
-            "chat_id": str(chat_id),
-            "sender_id": str(sender_id),
-            "profile": str(entry.get("profile") or "developer"),
-            "session_key": str(entry.get("session_key") or ""),
-            "host_pid": os.getpid(),
-            "created_at": now,
-            "last_active": now,
-        }
-        data["attachments"][self._key(platform, str(chat_id))] = record
-        self._write(data)
-        return record
+
+        def _mutate(data: dict[str, Any]) -> dict[str, Any] | None:
+            entry = data["codes"].get(digest)
+            if not isinstance(entry, dict):
+                return None
+            if str(entry.get("platform")) != platform.value:
+                return None
+            if float(entry.get("expires_at") or 0) < now:
+                data["codes"].pop(digest, None)
+                return None
+            data["codes"].pop(digest, None)
+            # A new attach replaces this session's old attachment, including a
+            # move to a different chat (plan D1).
+            for existing_key, existing in list(data["attachments"].items()):
+                if (
+                    existing_key == self._key(platform, chat_id)
+                    or str(existing.get("session_key"))
+                    == str(entry.get("session_key"))
+                ):
+                    data["attachments"].pop(existing_key, None)
+            # Record the host's process identity (audit finding 5) so liveness
+            # can tell "the attaching process" apart from "whoever polls now".
+            host_started_at: Any = None
+            try:
+                from unboundcode.worktrees.lock import process_start_time
+
+                host_started_at = process_start_time(os.getpid())
+            except Exception:  # noqa: BLE001 - pid alone still helps
+                host_started_at = None
+            record = {
+                "platform": platform.value,
+                "chat_id": str(chat_id),
+                "sender_id": str(sender_id),
+                "profile": str(entry.get("profile") or "developer"),
+                "session_key": str(entry.get("session_key") or ""),
+                "host_pid": os.getpid(),
+                "host_started_at": host_started_at,
+                "created_at": now,
+                "last_active": now,
+            }
+            data["attachments"][self._key(platform, str(chat_id))] = record
+            return record
+
+        return self._locked_update(_mutate)
 
     # ── Attachments ───────────────────────────────────────────────────
 
@@ -301,18 +394,18 @@ class AttachmentStore:
         ]
 
     def touch(self, platform: Platform, chat_id: str) -> None:
-        data = self._read()
-        record = data["attachments"].get(self._key(platform, chat_id))
-        if record is None:
-            return
-        record["last_active"] = time.time()
-        self._write(data)
+        def _mutate(data: dict[str, Any]) -> None:
+            record = data["attachments"].get(self._key(platform, chat_id))
+            if record is not None:
+                record["last_active"] = time.time()
+
+        self._locked_update(_mutate)
 
     def detach(self, platform: Platform, chat_id: str) -> None:
-        data = self._read()
-        value = data["attachments"].pop(self._key(platform, chat_id), None)
-        if value is not None:
-            self._write(data)
+        def _mutate(data: dict[str, Any]) -> None:
+            data["attachments"].pop(self._key(platform, chat_id), None)
+
+        self._locked_update(_mutate)
 
     def expiry_reason(
         self, record: dict[str, Any], *, now: float | None = None
@@ -333,18 +426,19 @@ class AttachmentStore:
     def prune_stale(self) -> int:
         """Drop records whose host process is gone; returns how many."""
 
-        data = self._read()
-        keep: dict[str, Any] = {}
-        removed = 0
-        for key, record in data["attachments"].items():
-            if _host_alive(record):
-                keep[key] = record
-            else:
-                removed += 1
-        if removed:
-            data["attachments"] = keep
-            self._write(data)
-        return removed
+        def _mutate(data: dict[str, Any]) -> int:
+            keep: dict[str, Any] = {}
+            removed = 0
+            for key, record in data["attachments"].items():
+                if _host_alive(record):
+                    keep[key] = record
+                else:
+                    removed += 1
+            if removed:
+                data["attachments"] = keep
+            return removed
+
+        return self._locked_update(_mutate)
 
 
 # ── Polling lock ──────────────────────────────────────────────────────
@@ -353,8 +447,15 @@ class AttachmentStore:
 class PollingLock:
     """One poller per platform: the terminal refuses a second one."""
 
-    def __init__(self, platform: Platform, path: str | Path | None = None):
+    def __init__(
+        self,
+        platform: Platform,
+        path: str | Path | None = None,
+        *,
+        owner: str = "attachment",
+    ):
         self.platform = platform
+        self.owner = owner
         self.path = (
             Path(path).expanduser()
             if path is not None
@@ -365,17 +466,35 @@ class PollingLock:
         # Plan M16: ownership is an OS lock held for as long as this host runs.
         # The operating system drops it on a crash, so a reused pid cannot keep
         # a dead attachment looking alive.
+        # R4: the owner kind is recorded in the lock file, so refusal messages
+        # can name the real holder (daemon vs attachment) instead of always
+        # blaming an attachment.
         from unboundcode.service import worker_lock
 
         try:
-            worker_lock.acquire_worker("attachment", path=self.path)
+            worker_lock.acquire_worker(self.owner, path=self.path)
         except worker_lock.WorkerAlreadyRunning as error:
             pid = error.owner.get("pid", "?")
+            kind = str(error.owner.get("owner") or "")
+            # Audit finding 3: name the actual holder and the right remedy.
+            # The daemon polls the same lock but has no attached chat to
+            # /detach from; only a terminal attach can be freed from chat.
+            if kind == "attachment":
+                remedy = (
+                    "Send /detach in the attached chat, or close that "
+                    "terminal, to free it."
+                )
+            elif kind in ("daemon", "web"):
+                remedy = (
+                    "Stop the daemon (`unboundcode agent stop`) or close the "
+                    "dashboard, then try /attach again."
+                )
+            else:
+                remedy = "Close the other UnboundCode process, then retry."
             return (
                 False,
-                f"another process (pid {pid}) is already polling "
-                f"{self.platform.value}. Send /detach in the attached chat, "
-                "or close that terminal, to free it.",
+                f"another process ({kind or 'unknown'}, pid {pid}) is already "
+                f"polling {self.platform.value}. {remedy}",
             )
         except OSError as error:
             return False, f"could not take the polling lock: {error}"
@@ -390,6 +509,67 @@ class PollingLock:
 
 
 # ── Chat approvals ────────────────────────────────────────────────────
+
+# Argument keys whose values must never appear in a chat approval prompt.
+_APPROVAL_BODY_KEYS = frozenset(
+    {
+        "content",
+        "new_content",
+        "old_content",
+        "text",
+        "patch",
+        "diff",
+        "body",
+        "command",
+    }
+)
+
+
+def _approval_digest(tool_name: str, arguments: dict[str, Any]) -> str | None:
+    """One-line, content-free summary of a tool call for chat approval.
+
+    Returns None when the call cannot be summarized without its payload
+    (the broker then fails closed and asks for terminal approval). Paths,
+    sizes, and operation names are safe to show; file bodies and shell
+    command text are not (audit finding 7).
+    """
+
+    args = arguments if isinstance(arguments, dict) else {}
+    path = str(args.get("path") or args.get("file_path") or args.get("file") or "")
+    if tool_name in ("file_write", "file_edit"):
+        body = str(args.get("content") or args.get("new_content") or "")
+        size = len(body.encode("utf-8", "replace"))
+        where = path or "(no path)"
+        return f"{tool_name} {where} ({size} bytes)"
+    if tool_name == "bash_execute":
+        # A shell command is exactly what the approver must judge, and its
+        # text must not travel to the chat (finding 7). Fail closed like the
+        # old over-bound rule: approve in the terminal where it is shown.
+        return None
+    parts: list[str] = []
+    if path:
+        parts.append(path)
+    for key in ("operation", "op", "action", "scope"):
+        value = args.get(key)
+        if isinstance(value, str) and value:
+            parts.append(f"{key}={value}")
+    # R5: only numeric/bool flags are shown. Free-text string arguments
+    # (memory_save content, search queries, prompts, ...) are payloads the
+    # approver cannot judge from a digest and must not travel to the chat.
+    visible = {
+        key: value
+        for key, value in args.items()
+        if key not in _APPROVAL_BODY_KEYS
+        and isinstance(value, (int, float, bool))
+    }
+    if visible:
+        parts.append(
+            ", ".join(f"{key}={value}" for key, value in sorted(visible.items()))
+        )
+    detail = " ".join(parts).strip()
+    if not detail:
+        return None
+    return f"{tool_name} {detail}"[:300]
 
 
 class ApprovalBroker:
@@ -415,15 +595,18 @@ class ApprovalBroker:
     def request(self, tool_name: str, arguments: dict[str, Any], reason: str) -> str:
         if self._closed:
             return "n"
-        detail = json.dumps(arguments, sort_keys=True, default=str)
-        if len(detail) > 3_000:
-            # Plan M9: fail closed. The approver cannot read the whole action
-            # in chat, so ask them to review it where it is shown in full.
+        # Audit finding 7: never put raw tool arguments in the chat. For
+        # file_write the arguments *are* the file content; sending them to a
+        # third-party cloud leaks the working tree to the phone. Send a
+        # digest (path, size, operation) the approver can judge from, and
+        # keep the fail-closed rule for anything that cannot be summarized.
+        detail = _approval_digest(tool_name, arguments)
+        if detail is None:
             try:
                 asyncio.run_coroutine_threadsafe(
                     self.host.send(
-                        "This action is too long to review in chat. "
-                        "Approve it in the terminal."
+                        "This action cannot be summarized safely for chat "
+                        "review. Approve it in the terminal."
                     ),
                     self.host.loop,
                 )
@@ -506,7 +689,10 @@ class AttachmentHost:
         self.session_key = str(record.get("session_key") or "")
         self.loop = asyncio.get_running_loop()
         self.broker = ApprovalBroker(self)
-        self._queue: asyncio.Queue[str] = asyncio.Queue(maxsize=1)
+        # Audit finding 17: queue instead of dropping. One running turn plus
+        # a small backlog; beyond that the chat is told to wait, not silently
+        # lose the message.
+        self._queue: asyncio.Queue[str] = asyncio.Queue(maxsize=8)
         self._stop = asyncio.Event()
         self._running = False
         self._lock = PollingLock(self.platform)
@@ -576,6 +762,8 @@ class AttachmentHost:
                 self._offset = max(
                     int(update.get("update_id") or 0) for update in updates
                 ) + 1
+            # R2: the drain consumed updates; persist so they are not replayed.
+            save_poll_watermark(self.platform, self._offset)
         elif hasattr(adapter, "receive_notification"):
             for _ in range(20):
                 notification = await adapter.receive_notification()
@@ -584,6 +772,7 @@ class AttachmentHost:
                 receipt = notification.get("receiptId")
                 if receipt:
                     await adapter.delete_notification(receipt)
+                    save_poll_watermark(self.platform, int(receipt))
 
     async def _poll(self, adapter: Any) -> None:
         while not self._stop.is_set():
@@ -594,9 +783,31 @@ class AttachmentHost:
                         self._offset = max(
                             self._offset, int(update.get("update_id") or 0) + 1
                         )
+                        # Audit finding 15: handle_webhook returns None for
+                        # callback_query updates, so button presses used to
+                        # vanish on the attached path. Route them like the
+                        # default poller does (as synthetic messages).
+                        callback = update.get("callback_query")
+                        if callback:
+                            # R7: answer so the client stops its loading spinner.
+                            try:
+                                await adapter._api_call(
+                                    "answerCallbackQuery",
+                                    {"callback_query_id": callback.get("id", "")},
+                                )
+                            except Exception:  # noqa: BLE001 - spinner only
+                                pass
+                            message = self._callback_message(callback)
+                            if message is not None:
+                                await self.route(message)
+                            continue
                         message = await adapter.handle_webhook(update)
                         if message is not None:
                             await self.route(message)
+                    # R2: persist after each batch so the daemon resumes where
+                    # this host stopped instead of replaying consumed updates.
+                    if updates:
+                        save_poll_watermark(self.platform, self._offset)
                 elif hasattr(adapter, "receive_notification"):
                     notification = await adapter.receive_notification()
                     if notification:
@@ -604,6 +815,8 @@ class AttachmentHost:
                         message = await adapter.handle_webhook(notification)
                         if receipt:
                             await adapter.delete_notification(receipt)
+                            # R2: receipt ids are monotonic per instance.
+                            save_poll_watermark(self.platform, int(receipt))
                         if message is not None:
                             await self.route(message)
                     else:
@@ -615,6 +828,40 @@ class AttachmentHost:
             except Exception as error:  # noqa: BLE001 - polling stays alive
                 logger.warning("attachment polling error: %s", type(error).__name__)
                 await asyncio.sleep(2.0)
+
+    def _callback_message(self, callback: dict[str, Any]) -> IncomingMessage | None:
+        """Turn a Telegram callback_query into a routable message (finding 15).
+
+        Mirrors TelegramAdapter._handle_callback: the callback_data becomes
+        the message text. route() then applies the same private-chat,
+        sender, and timestamp guards as any other message, so a button press
+        from another chat is dropped silently.
+        """
+
+        data = str(callback.get("data") or "")
+        chat = (callback.get("message") or {}).get("chat") or {}
+        chat_id = str(chat.get("id") or "")
+        sender = callback.get("from") or {}
+        if not data or not chat_id:
+            return None
+        # R7: Telegram callback_query objects carry no date. Timestamp 0 makes
+        # route()'s pre-attach guard skip (same as the WhatsApp parser, which
+        # also yields no date); the chat/sender guards still apply. Defaulting
+        # to now() would let a stale button press bypass that guard.
+        try:
+            stamp = float(callback.get("date") or 0)
+        except (TypeError, ValueError):
+            stamp = 0.0
+        return IncomingMessage(
+            platform=self.platform,
+            chat_id=chat_id,
+            sender_id=str(sender.get("id") or ""),
+            sender_name=str(sender.get("first_name") or ""),
+            text=data,
+            timestamp=stamp,
+            raw=callback,
+            message_id=str(callback.get("id") or ""),
+        )
 
     async def _expiry_loop(self) -> None:
         while not self._stop.is_set():
@@ -661,7 +908,17 @@ class AttachmentHost:
                     )
                 except asyncio.TimeoutError:
                     # Plan M8: say so in the chat; the answer will not arrive.
+                    # R8: actually cancel the turn task. Shielding + announcing
+                    # "stopped" while run_remote_turn kept executing tools was
+                    # the finding-16 gap.
                     stopped = True
+                    self._turn_task.cancel()
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(self._turn_task), timeout=5
+                        )
+                    except (asyncio.TimeoutError, asyncio.CancelledError):
+                        pass
                 except asyncio.CancelledError:
                     pass
         # Release only after the wait, so a new host cannot start polling while
@@ -791,15 +1048,14 @@ class AttachmentHost:
         if text.startswith("/"):
             await self.send("Unknown command. Send /help for the attached-chat list.")
             return
-        # A popped turn is already waiting in _running, so the one-slot queue
-        # must not accept another while it waits for the lock.
-        if self._running:
-            await self.send("Busy with another turn; send that again when it finishes.")
-            return
+        # Audit finding 17: queue behind the running turn (bounded). Only a
+        # full queue asks the user to resend; nothing is dropped silently.
         try:
             self._queue.put_nowait(text)
         except asyncio.QueueFull:
-            await self.send("Busy with another turn; send that again when it finishes.")
+            await self.send(
+                "Busy and the queue is full; send that again when it finishes."
+            )
             return
         if getattr(
             getattr(self.agent, "_turn_lock", None), "locked", lambda: False
@@ -811,7 +1067,6 @@ class AttachmentHost:
 
         from unboundcode.session_models import (
             key_available,
-            persist_choice,
             provider_label,
             provider_names,
             switch_provider,
@@ -857,10 +1112,13 @@ class AttachmentHost:
         except Exception as error:  # noqa: BLE001 - report, keep the chat alive
             await self.send(f"Could not switch provider: {error}")
             return
-        persist_choice(provider, model)
+        # Audit finding 6: a chat pick is session-scoped. It must not rewrite
+        # the machine-wide default model (persist_choice) for new sessions;
+        # only the terminal picker may do that.
+        self._persist_session_choice(provider, model)
         self._provider_pending = []
         await self.send(
-            f"✅ Provider set to {provider_label(provider)}.\n"
+            f"✅ Provider set to {provider_label(provider)} for this session.\n"
             f"Current model: `{model}`\n\n"
             f"{await self._model_list_text(provider)}"
         )
@@ -899,7 +1157,6 @@ class AttachmentHost:
             context_summary,
             default_model_for,
             format_context,
-            persist_choice,
             provider_label,
         )
 
@@ -961,7 +1218,8 @@ class AttachmentHost:
         except Exception as error:  # noqa: BLE001 - report, keep the chat alive
             await self.send(f"Could not change model: {error}")
             return
-        persist_choice(provider, model)
+        # Audit finding 6: session-scoped only (see _provider_command).
+        self._persist_session_choice(provider, model)
         summary = context_summary(self.agent)
         compact = getattr(self.agent, "compact_context", None)
         if (
@@ -980,9 +1238,41 @@ class AttachmentHost:
         await self.send(
             f"✅ Model set to `{model}` on {provider_label(provider)}.\n"
             f"{note}\n\n"
-            "Saved as the default for new sessions. Auto-routing is paused so "
-            "this pick sticks.\nSend /models to change it again."
+            "Applies to this session only; the machine default is unchanged. "
+            "Auto-routing is paused so this pick sticks.\n"
+            "Send /models to change it again."
         )
+
+    def _persist_session_choice(self, provider: str, model: str) -> None:
+        """Record a chat model pick on the session only (audit finding 6).
+
+        `persist_session_choice(agent)` reads the live provider/model from the
+        agent (already switched by switch_provider/apply_model) and appends a
+        session_state record, so the pick survives a resume of *this* session
+        without touching the machine-wide default that `persist_choice`
+        writes. The provider/model args are kept for the call sites' clarity
+        and as a fallback if the agent lacks a session store.
+        """
+
+        try:
+            from unboundcode.session_models import persist_session_choice
+
+            if not persist_session_choice(self.agent):
+                # No session file yet: record against the session key directly
+                # if a store is reachable from the agent.
+                store = getattr(self.agent, "session_store", None)
+                append = getattr(store, "append_state", None)
+                if callable(append) and self.session_key:
+                    append(
+                        self.session_key,
+                        {
+                            "model_provider": provider,
+                            "model": model,
+                            "reasoning_effort": "",
+                        },
+                    )
+        except Exception:  # noqa: BLE001 - the live switch already succeeded
+            logger.warning("could not persist session model choice")
 
     def _status_text(self) -> str:
         reason = self.store.expiry_reason(self.record)
@@ -1009,7 +1299,9 @@ class AttachmentHost:
         while not self._stop.is_set():
             text = await self._queue.get()
             if self._stop.is_set():
-                # Detach can win the race after a queued message wakes us.
+                # Audit finding 16: detach won the race after this message
+                # was queued. Do not run the turn, and do not send its reply
+                # after the detach announcement.
                 break
             self._running = True
             try:
@@ -1023,8 +1315,11 @@ class AttachmentHost:
                 from unboundcode.memstore.secrets import redact
 
                 reply = redact(response or "")
-                for chunk in _split_message(reply, 4_000):
-                    await self.send(chunk)
+                # Audit finding 16: a detach during this turn suppresses the
+                # reply instead of landing it after the detach message.
+                if not self._stop.is_set():
+                    for chunk in _split_message(reply, 4_000):
+                        await self.send(chunk)
             except Exception as error:  # noqa: BLE001 - the host stays alive
                 await self.send(f"Turn failed: {type(error).__name__}")
             finally:
@@ -1064,13 +1359,27 @@ class AttachmentHost:
 # ── Helpers used by the CLI and Messenger ─────────────────────────────
 
 
-def acquire_polling_lock(platform: Platform) -> PollingLock | None:
-    """Take the per-platform poller lock, or return None with a log line."""
+def acquire_polling_lock(
+    platform: Platform, *, owner: str = "daemon"
+) -> PollingLock | None:
+    """Take the per-platform poller lock, or return None with a log line.
 
-    lock = PollingLock(platform)
+    Audit finding 3: the refusal used to be a bare warning, so a terminal
+    attach silently deafened the daemon's default chats. Name the holder so
+    the operator can tell an attach (expected) from a stuck process.
+    R4: ``owner`` is recorded in the lock file so the *next* refusal can name
+    this holder correctly.
+    """
+
+    lock = PollingLock(platform, owner=owner)
     acquired, reason = lock.acquire()
     if not acquired:
-        logger.warning("polling refused: %s", reason)
+        logger.warning(
+            "%s polling refused: %s Default chats on this platform will not "
+            "answer until the holder releases it.",
+            platform.value,
+            reason,
+        )
         return None
     return lock
 
@@ -1081,12 +1390,13 @@ def attachment_for_chat(platform: Platform, chat_id: str) -> dict[str, Any] | No
     try:
         store = AttachmentStore()
         record = store.get(platform, chat_id)
-        if record is not None and store.expiry_reason(record) == "host_gone":
-            # The terminal that owned this chat is gone. Remove the record so
-            # the daemon does not drop every message from this chat forever;
-            # idle/max-age records are left for the live host to detach itself.
-            store.detach(platform, chat_id)
-            return None
+        if record is not None and store.expiry_reason(record) is not None:
+            # Audit finding 5: detach on *any* expiry reason when the host is
+            # gone (idle/max-age records of a dead host must not keep
+            # swallowing the chat). A live host detaches itself on idle/max-age.
+            if not _host_alive(record):
+                store.detach(platform, chat_id)
+                return None
         return record
     except Exception:  # noqa: BLE001 - an unreadable store must not unlock commands
         # A truthy sentinel makes Messenger drop the chat. Returning None here
@@ -1109,45 +1419,68 @@ def make_attach_code(
 
 
 async def _next_message(
-    adapter: Any, offset: int
+    adapter: Any, offset: int, skipped: set[int] | None = None
 ) -> tuple[IncomingMessage | None, int]:
-    """Read one platform message, advancing the Telegram offset."""
+    """Read one platform message for the attach handshake.
+
+    Audit finding 12: non-attach messages must not be consumed. R1: stopping
+    *before* the first non-attach message livelocks — the same batch is
+    re-fetched forever and a later ``/attach`` in it is never seen. Instead
+    scan the whole batch for ``/attach`` without consuming anything before
+    it; if none is found, advance past the batch *in memory only* and record
+    the skipped ids in ``skipped`` so the next poller still receives them
+    (the persisted watermark covers the restart case: it is never advanced
+    past a skipped id here).
+    """
 
     if hasattr(adapter, "get_updates"):
         updates = await adapter.get_updates(offset=offset, timeout=25)
-        messages: list[tuple[IncomingMessage, int]] = []
-        next_offset = offset
+        if not updates:
+            return None, offset
+        batch_end = offset
         for update in updates:
             update_id = int(update.get("update_id") or 0)
-            next_offset = max(next_offset, update_id + 1)
+            batch_end = max(batch_end, update_id + 1)
             message = await adapter.handle_webhook(update)
-            if message is not None:
-                messages.append((message, update_id + 1))
-        if not messages:
-            return None, next_offset
-        # A batch can contain an old command and /attach <code> together. Return
-        # the attach message, or the handshake would consume and discard it while
-        # reporting only the first message. The offset stops after the message we
-        # return, so anything after it is still available to the host's poller.
-        selected = next(
-            (
-                item
-                for item in messages
-                if (item[0].text or "").strip().startswith("/attach ")
-            ),
-            messages[0],
-        )
-        return selected[0], selected[1]
+            if message is None:
+                # Callback queries and other non-message updates: the host
+                # poller handles callbacks itself (finding 15). Skip over
+                # them in memory; they are not attach messages.
+                if skipped is not None:
+                    skipped.add(update_id)
+                continue
+            if (message.text or "").strip().startswith("/attach "):
+                # Consume only up to and including the attach message.
+                return message, update_id + 1
+            if skipped is not None:
+                skipped.add(update_id)
+        # No attach in this batch: advance in memory only. The watermark is
+        # deliberately NOT saved — the next poller must still receive these.
+        return None, batch_end
     if hasattr(adapter, "receive_notification"):
         notification = await adapter.receive_notification()
         if not notification:
             await asyncio.sleep(2.0)
             return None, offset
-        receipt = notification.get("receiptId")
         message = await adapter.handle_webhook(notification)
+        text = (message.text or "").strip() if message is not None else ""
+        if message is not None and text.startswith("/attach "):
+            receipt = notification.get("receiptId")
+            if receipt:
+                await adapter.delete_notification(receipt)
+                save_poll_watermark(
+                    Platform.WHATSAPP, int(receipt)
+                )
+            return message, offset
+        # Non-attach WhatsApp message. Green API redelivers the same head
+        # notification until its receipt is deleted, so leaving it queued
+        # would livelock the handshake (an /attach behind it could never be
+        # reached). Delete it to make progress; this loss window is limited
+        # to the handshake, during which this terminal holds the lock anyway.
+        receipt = notification.get("receiptId")
         if receipt:
             await adapter.delete_notification(receipt)
-        return message, offset
+        return None, offset
     return None, offset
 
 
@@ -1190,10 +1523,15 @@ async def await_attachment(
         raise RuntimeError(reason)
     host: AttachmentHost | None = None
     try:
-        offset = 0
+        # R1/R2: resume from the persisted watermark instead of 0, and track
+        # ids skipped during the handshake so the host does not re-deliver
+        # them to itself. The watermark is only advanced past the attach
+        # message itself (in _next_message / below), never past skipped ids.
+        offset = load_poll_watermark(platform)
+        skipped: set[int] = set()
         deadline = time.time() + max(30, int(ttl))
         while time.time() < deadline:
-            message, offset = await _next_message(adapter, offset)
+            message, offset = await _next_message(adapter, offset, skipped)
             if message is None:
                 continue
             text = (message.text or "").strip()
@@ -1212,6 +1550,14 @@ async def await_attachment(
             if record is None:
                 # A stranger gets no oracle from a wrong or expired code.
                 continue
+            # The attach message is consumed; persist past it (R2). Skipped
+            # non-attach ids before it stay unacknowledged for the next
+            # poller — save_poll_watermark only ever moves forward, and the
+            # host's own offset below starts past them so it never replays
+            # them into the attached session (route()'s timestamp guard also
+            # refuses anything dated before the attach).
+            if platform is Platform.TELEGRAM:
+                save_poll_watermark(platform, offset)
             candidate = AttachmentHost(
                 agent,
                 record,
@@ -1219,6 +1565,7 @@ async def await_attachment(
                 messenger=messenger,
                 offset=offset,
             )
+            candidate._skipped_ids = skipped
             # Assign only after start succeeds: the outer finally releases the
             # lock when no host owns it.
             await candidate.start(lock_held=True)

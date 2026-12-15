@@ -128,6 +128,64 @@ def _pair_path() -> Path:
     return Path.home() / ".unboundcode" / "messaging_pair.json"
 
 
+def _watermark_path() -> Path:
+    return Path.home() / ".unboundcode" / "messaging_watermarks.json"
+
+
+def load_poll_watermark(platform: "Platform") -> int:
+    """Persisted poll offset for one platform (0 = none recorded yet).
+
+    Telegram redelivers unacknowledged updates for 24h and Green API
+    redelivers undeleted notifications, so a poller that always starts at 0
+    replays the whole backlog after every restart (audit finding 4).
+    """
+
+    try:
+        data = json.loads(_watermark_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    try:
+        return max(0, int(data.get(platform.value) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def save_poll_watermark(platform: "Platform", offset: int) -> None:
+    """Advance one platform's persisted poll offset (best effort)."""
+
+    path = _watermark_path()
+    try:
+        data: dict[str, Any] = {}
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, ValueError):
+            pass
+        current = 0
+        try:
+            current = max(0, int(data.get(platform.value) or 0))
+        except (TypeError, ValueError):
+            pass
+        if int(offset) <= current:
+            return
+        data[platform.value] = int(offset)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        restrict_dir_to_owner(path.parent)
+        # R3: per-pid temp name so two pollers cannot clobber each other's
+        # temp file mid-write (the read-modify-write itself is unlocked, but
+        # a lost update only costs a replay; a torn file would lose both).
+        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(data), encoding="utf-8")
+        restrict_to_owner(temporary)
+        os.replace(temporary, path)
+    except OSError:
+        # A lost watermark only costs a replay next restart; never crash poll.
+        pass
+
+
 def create_pair_code(ttl: int = PAIR_TTL_SECONDS) -> str:
     """Create one single-use pairing code and persist only its hash."""
 
@@ -441,6 +499,10 @@ class TelegramAdapter(MessagingAdapter):
         self._allowed_chat_ids: set[str] = set()
         self._http: httpx.AsyncClient | None = None
         self._last_error = ""
+        # Polling dedupe lives on the adapter that polls (audit finding 1):
+        # start_polling referenced self.dedupe, which only Messenger had, so
+        # the first real update crashed the loop forever.
+        self.dedupe = BoundedMessageCache()
 
     @property
     def api_url(self) -> str:
@@ -658,9 +720,10 @@ The bot will automatically:
         _stop = shutdown_event or asyncio.Event()
 
         # Plan D1: only one process may poll this bot token at a time.
+        # R4: identify as the daemon so refusal messages name the real holder.
         from unboundcode.messaging_attach import acquire_polling_lock
 
-        lock = acquire_polling_lock(self.platform)
+        lock = acquire_polling_lock(self.platform, owner="daemon")
         if lock is None:
             return
 
@@ -679,7 +742,25 @@ The bot will automatically:
         # Also accept callback_query updates (button presses)
         # added to allowed_updates in get_updates below
 
-        offset = 0
+        # Resume from the persisted watermark (audit finding 4) so a restart
+        # does not replay up to 24h of already-acknowledged updates. On the
+        # first ever run there is no watermark: drain the backlog once
+        # instead of processing messages sent before the bot was watched.
+        offset = load_poll_watermark(self.platform)
+        if not offset:
+            try:
+                for _ in range(20):
+                    backlog = await self.get_updates(offset=0, timeout=0)
+                    if not backlog:
+                        break
+                    offset = max(
+                        int(u.get("update_id") or 0) for u in backlog
+                    ) + 1
+                if offset:
+                    save_poll_watermark(self.platform, offset)
+            except Exception:  # noqa: BLE001 - a failed drain must not block polling
+                logger.warning("telegram backlog drain failed; polling from 0")
+                offset = 0
         consecutive_errors = 0
         max_backoff = 30
         _pending_tasks: set[asyncio.Task] = set()
@@ -737,6 +818,10 @@ The bot will automatically:
                     # losing the message; dedupe absorbs the re-delivery.
                     offset = update_id + 1
 
+                # Persist the watermark after each batch so a restart resumes
+                # here instead of replaying acknowledged updates (finding 4).
+                save_poll_watermark(self.platform, offset)
+
                 # Small sleep between polls to avoid hammering
                 await asyncio.sleep(interval)
 
@@ -753,12 +838,25 @@ The bot will automatically:
                 )
                 await asyncio.sleep(backoff)
 
-        # Wait for any in-flight message processing to finish
+        # Wait for any in-flight message processing to finish (R6: bounded,
+        # so a stuck LLM reply cannot block lock release forever).
         try:
             if _pending_tasks:
                 logger.info(
                     f"Waiting for {len(_pending_tasks)} pending messages...")
-                await asyncio.gather(*_pending_tasks, return_exceptions=True)
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*_pending_tasks, return_exceptions=True),
+                        timeout=30,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "telegram drain timed out; cancelling %d tasks",
+                        len(_pending_tasks),
+                    )
+                    for task in list(_pending_tasks):
+                        task.cancel()
+                    await asyncio.gather(*_pending_tasks, return_exceptions=True)
         finally:
             lock.release()
         logger.info("Telegram polling stopped")
@@ -972,6 +1070,9 @@ class WhatsAppGreenAPIAdapter(MessagingAdapter):
         self.owner_phone = owner_phone or ""
         self._http: httpx.AsyncClient | None = None
         self._polling = False
+        # Same fix as TelegramAdapter (audit finding 1): the polling loop
+        # dedupes on this adapter-owned cache.
+        self.dedupe = BoundedMessageCache()
 
     @property
     def api_url(self) -> str:
@@ -1060,6 +1161,13 @@ No Twilio, no business account, no monthly fees."""
         if not text:
             return None
 
+        # Audit finding 8: pairing registers a *chat*, so a group chat would
+        # authorize every member. Default chats are private-only, matching
+        # the attached path's is_private_chat rule. Group messages are
+        # ignored here; the poller still deletes the receipt.
+        if str(chat_id).endswith("@g.us"):
+            return None
+
         return IncomingMessage(
             platform=Platform.WHATSAPP,
             chat_id=chat_id,
@@ -1091,14 +1199,38 @@ No Twilio, no business account, no monthly fees."""
         _stop = shutdown_event or asyncio.Event()
 
         # Plan D1: only one process may poll this instance at a time.
+        # R4: identify as the daemon so refusal messages name the real holder.
         from unboundcode.messaging_attach import acquire_polling_lock
 
-        lock = acquire_polling_lock(self.platform)
+        lock = acquire_polling_lock(self.platform, owner="daemon")
         if lock is None:
             return
         self._polling = True
         logger.info("WhatsApp (Green API) polling started")
 
+        # Audit findings 4 + 11: Green API has no offset, so on the first run
+        # drain whatever is already queued instead of processing stale
+        # messages, and afterwards delete each receipt as soon as the message
+        # is accepted (at-most-once, matching Telegram) rather than after the
+        # reply finishes. Receipt ids are monotonic per instance, so the
+        # persisted watermark is the last receipt id seen.
+        watermark = load_poll_watermark(self.platform)
+        if not watermark:
+            try:
+                for _ in range(20):
+                    stale = await self.receive_notification()
+                    if not stale:
+                        break
+                    receipt = stale.get("receiptId")
+                    if receipt:
+                        watermark = max(watermark, int(receipt))
+                        await self.delete_notification(receipt)
+                if watermark:
+                    save_poll_watermark(self.platform, watermark)
+            except Exception:  # noqa: BLE001 - a failed drain must not block polling
+                logger.warning("whatsapp backlog drain failed; polling live")
+
+        _pending_tasks: set[asyncio.Task] = set()
         consecutive_errors = 0
         while not _stop.is_set() and self._polling:
             try:
@@ -1121,17 +1253,19 @@ No Twilio, no business account, no monthly fees."""
                             "[WhatsApp] message from %s",
                             msg.sender_name or msg.sender_id or "unknown",
                         )
-                        try:
-                            await messenger.process_and_reply(msg)
-                        except Exception as error:  # noqa: BLE001
-                            self._last_error = (
-                                f"whatsapp reply failed: {self._safe_error(error)}"
-                            )
-                            logger.error(self._last_error)
-                    # Delete only after the message was accepted or duplicate;
+                        # Dispatch concurrently like Telegram (finding 11):
+                        # polling must not block on an LLM reply.
+                        task = asyncio.create_task(
+                            self._safe_process(messenger, msg)
+                        )
+                        _pending_tasks.add(task)
+                        task.add_done_callback(_pending_tasks.discard)
+                    # Delete as soon as the message is accepted or duplicate;
                     # a full cache leaves it for a later poll.
                     if receipt_id:
                         await self.delete_notification(receipt_id)
+                        watermark = max(watermark, int(receipt_id))
+                        save_poll_watermark(self.platform, watermark)
                     consecutive_errors = 0
                     self._last_error = ""
                 else:
@@ -1149,8 +1283,35 @@ No Twilio, no business account, no monthly fees."""
                 )
                 await asyncio.sleep(backoff)
 
-        lock.release()
+        # Drain in-flight replies before releasing the lock (finding 11, R6:
+        # bounded so a stuck reply cannot block lock release forever).
+        try:
+            if _pending_tasks:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*_pending_tasks, return_exceptions=True),
+                        timeout=30,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "whatsapp drain timed out; cancelling %d tasks",
+                        len(_pending_tasks),
+                    )
+                    for task in list(_pending_tasks):
+                        task.cancel()
+                    await asyncio.gather(*_pending_tasks, return_exceptions=True)
+        finally:
+            lock.release()
         logger.info("WhatsApp polling stopped")
+
+    @staticmethod
+    async def _safe_process(messenger: Any, msg: Any) -> None:
+        """Process a message safely, catching all errors."""
+
+        try:
+            await messenger.process_and_reply(msg)
+        except Exception as e:
+            logger.error(f"Error processing message from {msg.sender_name}: {e}")
 
     async def close(self) -> None:
         self._polling = False
@@ -1303,6 +1464,11 @@ class Messenger:
             max(1, int(_settings().messaging.max_concurrent_replies))
         )
         self._load_config()
+        # Audit finding 2: the free-form chat handler used to be installed
+        # only by the daemon's Telegram block and by `messaging listen`, so
+        # WhatsApp-only daemons and web-process webhooks silently had no
+        # handler. Install the default here; set_handler still overrides.
+        self._message_handler = create_chat_handler()
 
     def _load_config(self) -> None:
         """Load registered chats and adapter config from disk."""
@@ -1587,6 +1753,9 @@ class Messenger:
 
     def register_chat(self, platform: Platform, chat_id: str) -> None:
         """Register a chat to receive notifications."""
+        # Audit finding 9: reload first so a save from this process cannot
+        # clobber chats another process paired in the meantime.
+        self._reload_authorization()
         self._registered_chats[platform].add(chat_id)
         # First chat registered on a platform becomes the owner
         if platform not in self._owner_chat_ids:
@@ -1595,6 +1764,8 @@ class Messenger:
 
     def unregister_chat(self, platform: Platform, chat_id: str) -> None:
         """Stop sending notifications to a chat."""
+        # Audit finding 9: reload first, same reason as register_chat.
+        self._reload_authorization()
         self._registered_chats[platform].discard(chat_id)
         if self._owner_chat_ids.get(platform) == chat_id:
             self._owner_chat_ids.pop(platform, None)
@@ -1627,6 +1798,8 @@ class Messenger:
 
         from unboundcode.config import get_settings
 
+        # Audit finding 9: count chats other processes paired, not just ours.
+        self._reload_authorization()
         registered = self._registered_chats.get(platform, set())
         limit = int(get_settings().messaging.max_paired_chats)
         return chat_id not in registered and len(registered) >= limit
@@ -1846,7 +2019,9 @@ class Messenger:
                 text=text,
             ))
 
-        # Broadcast to all registered chats
+        # Broadcast to all registered chats. Reload first (audit finding 9)
+        # so chats paired by another process receive the broadcast too.
+        self._reload_authorization()
         success = False
         for plat, chat_ids in self._registered_chats.items():
             adapter = self.adapters.get(plat)
@@ -2126,7 +2301,6 @@ class Messenger:
         Everything else → forwarded to the message handler (LLM chat).
         """
         text = msg.text.strip()
-        newly_registered = False
 
         # Plan D1: an attached chat belongs to the terminal host. Old commands
         # must never reach it, and the host answers everything itself.
@@ -2198,8 +2372,7 @@ class Messenger:
         # ── Built-in commands ───────────────────────
 
         if text == "/start":
-            if not newly_registered:
-                self.register_chat(msg.platform, msg.chat_id)
+            self.register_chat(msg.platform, msg.chat_id)
 
             welcome = (
                 "🤖 *UnboundCode connected!*\n\n"
@@ -2406,21 +2579,6 @@ class Messenger:
 
         # ── Free-form chat ──────────────────────────
 
-        # If auto-registered just now, send a welcome first
-        if newly_registered:
-            welcome = (
-                "👋 *Hey! I'm UnboundCode.*\n\n"
-                "I auto-registered you for notifications.\n"
-                "Send /help to see what I can do, or just chat!"
-            )
-            adapter = self.adapters.get(msg.platform)
-            if adapter and adapter.is_configured():
-                await adapter.send(OutgoingMessage(
-                    platform=msg.platform,
-                    chat_id=msg.chat_id,
-                    text=welcome,
-                ))
-
         if self._message_handler:
             key = f"{msg.platform.value}:{msg.chat_id}"
             chat_wait = self._chat_rate.peek(key)
@@ -2518,6 +2676,7 @@ class TelegramChatHandler:
 
     def __init__(self, max_history: int = 20):
         self._histories: dict[str, list[dict[str, str]]] = {}
+        self._chat_locks: dict[str, asyncio.Lock] = {}
         self._max_history = max_history
         self._provider = None
         self._provider_choice: tuple[str, str, str] | None = None
@@ -2572,7 +2731,19 @@ class TelegramChatHandler:
                 history.pop(0)
 
     async def __call__(self, msg: IncomingMessage) -> str | None:
-        """Handle a free-form message by chatting with the LLM."""
+        """Handle a free-form message by chatting with the LLM.
+
+        Audit finding 13: Telegram dispatches messages concurrently, so two
+        messages from one chat could interleave the shared history list
+        (user, user, assistant, assistant) and break pair-trimming. A
+        per-chat lock serializes one chat's turns; different chats still run
+        in parallel.
+        """
+        lock = self._chat_locks.setdefault(msg.chat_id, asyncio.Lock())
+        async with lock:
+            return await self._call_locked(msg)
+
+    async def _call_locked(self, msg: IncomingMessage) -> str | None:
         provider = self._get_provider()
         history = self._get_history(msg.chat_id)
 

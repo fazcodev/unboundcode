@@ -437,12 +437,17 @@ def test_attachment_liveness_uses_the_os_lock(
         lambda platform: lock_path,
     )
     record = _record(store)
-    # A reused pid cannot prove liveness while the OS lock is the authority.
-    record["host_pid"] = 999_999_999
     lock = PollingLock(Platform.TELEGRAM, path=lock_path)
     assert lock.acquire()[0] is True
     try:
+        # The record belongs to this process (same pid + start time the lock
+        # owner reports), so the held OS lock proves liveness.
         assert store.expiry_reason(record) is None
+        # Audit finding 5: a *different* process holding the lock must not
+        # keep this record alive. A bogus start time is a different host.
+        foreign = dict(record)
+        foreign["host_started_at"] = float(record.get("host_started_at") or 0) + 3600
+        assert store.expiry_reason(foreign) == "host_gone"
     finally:
         lock.release()
     assert store.expiry_reason(record) == "host_gone"
@@ -467,7 +472,14 @@ def test_a_crashed_host_is_swept_without_trusting_the_pid(
     try:
         assert holder.stdout is not None
         assert holder.stdout.readline().strip() == "locked"
-        record["host_pid"] = holder.pid
+        # Audit finding 5: liveness is the *recorded* host's identity, so
+        # point the record at the actual lock owner (its pid and start time
+        # as written in the lock file), not at the launcher's pid.
+        from unboundcode.service import worker_lock
+
+        owner = worker_lock.current_owner(lock_path) or {}
+        record["host_pid"] = owner.get("pid")
+        record["host_started_at"] = owner.get("process_started_at")
         assert store.expiry_reason(record) is None
     finally:
         holder.kill()
