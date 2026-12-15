@@ -18,8 +18,10 @@ from unboundcode.agent.prompt_history import PromptHistory
 from unboundcode.agent.prompt_queue import PromptQueue
 from unboundcode.agent.queue_dock import (
     CLEAR_ROW,
+    DRAFT_MAX_ROWS,
     QueueInputSession,
     QueueUIState,
+    draft_layout,
     quiescence_remaining,
     reasoning_height,
     reasoning_window,
@@ -472,6 +474,76 @@ def test_up_and_down_scroll_a_wrapped_queue_draft() -> None:
     assert state.caret == len(draft)
 
 
+def test_up_down_scroll_a_wrapped_queue_draft_before_recalling_history() -> None:
+    """Regression (mirrors the idle prompt): history used to win over caret
+    rows in the dock too, so a long queued draft was unscrollable whenever
+    any history existed. Caret rows must come first; history is recalled
+    only at the first/last row."""
+    history = PromptHistory()
+    history.remember("an earlier prompt")
+    draft = " ".join(f"word{index}" for index in range(200))
+    state = QueueUIState(draft=draft, caret=len(draft))
+
+    state = reduce_queue_key(
+        state, PromptQueue(), "up", width=80, history=history
+    )
+    assert state.draft == draft  # scrolled, not recalled
+    assert state.caret < len(draft)
+    state = reduce_queue_key(
+        state, PromptQueue(), "down", width=80, history=history
+    )
+    assert state.draft == draft
+    assert state.caret == len(draft)
+
+    # At the first row, Up recalls the earlier prompt.
+    state = QueueUIState(draft=draft, caret=0)
+    state = reduce_queue_key(
+        state, PromptQueue(), "up", width=80, history=history
+    )
+    assert state.draft == "an earlier prompt"
+
+
+def test_pgup_pgdn_page_a_wrapped_queue_draft() -> None:
+    draft = " ".join(f"word{index}" for index in range(200))
+    state = QueueUIState(draft=draft, caret=len(draft))
+    # The reducer measures inside the bordered box (width - 4).
+    inner = queue_dock._draft_inner_width(80)
+    rows, _top, current = draft_layout(state, inner)
+    assert current > DRAFT_MAX_ROWS
+
+    state = reduce_queue_key(state, PromptQueue(), "pgup", width=80)
+    _rows, _top, after = draft_layout(state, inner)
+    assert after == current - DRAFT_MAX_ROWS
+    state = reduce_queue_key(state, PromptQueue(), "pgdn", width=80)
+    _rows, _top, back = draft_layout(state, inner)
+    assert back == current
+
+
+def test_queue_pgup_pages_a_long_draft_instead_of_the_chat(monkeypatch) -> None:
+    """Session routing: PgUp must page a wrapped draft before the frame or
+    the history view claim it; a short draft still leaves PgUp alone."""
+    session = QueueInputSession(
+        console=Console(file=StringIO(), width=80, height=24, force_terminal=True),
+        queue=PromptQueue(),
+    )
+    session._running = True
+    session._refresh = lambda: None  # type: ignore[method-assign]
+    draft = " ".join(f"word{index}" for index in range(200))
+    session.state.draft = draft
+    session.state.caret = len(draft)
+
+    requested: list[bool] = []
+    session._request_history = lambda: requested.append(True)  # type: ignore[method-assign]
+    session.handle_key("pgup")
+    assert session.state.caret < len(draft)
+    assert requested == []
+
+    session.state.draft = "short"
+    session.state.caret = len("short")
+    session.handle_key("pgup")
+    assert requested == [True]
+
+
 def test_queue_draft_shows_a_later_lines_hint_at_the_top() -> None:
     draft = " ".join(f"word{index}" for index in range(200))
     output = _render(QueueUIState(draft=draft, caret=0), PromptQueue())
@@ -493,13 +565,16 @@ def test_clicking_a_wrapped_draft_row_places_the_caret() -> None:
     session.state.draft = "x" * 50
     session.state.caret = 50
     session.dock.live = SimpleNamespace(
-        _live_render=SimpleNamespace(_shape=(60, 3)),
+        _live_render=SimpleNamespace(_shape=(60, 7)),
         update=lambda *_args, **_kwargs: None,
     )
     try:
-        # Three painted rows ending at row 5 means the block starts at row 3.
-        session._handle_mouse(MouseEvent("press", 1, 4, 0, 0, cursor_row=5))
-        assert session.state.caret == 23
+        # Bordered fixed-height block (7 painted rows: top border, earlier
+        # hint, 3 draft rows, later hint, bottom border) ending at row 7
+        # starts at row 1; screen row 4 is the second draft row, whose
+        # text starts at index 19 at this width.
+        session._handle_mouse(MouseEvent("press", 1, 4, 0, 0, cursor_row=7))
+        assert session.state.caret == 19
     finally:
         session._running = False
 
@@ -1283,6 +1358,96 @@ def test_wheel_hands_scrolling_to_the_terminal_and_a_key_retakes_it() -> None:
         session._running = False
 
 
+def test_esc_clears_a_queued_draft_before_cancelling_the_turn() -> None:
+    """During a running turn, Esc used to cancel the turn immediately, so a
+    queued draft could never be cleared with Esc. Now Esc clears the draft
+    first (mirroring the idle prompt); a second Esc on the empty draft
+    stops the turn."""
+    session = QueueInputSession(
+        console=Console(file=StringIO(), width=60, no_color=True),
+        queue=PromptQueue(),
+    )
+    session._running = True
+
+    class _LiveTask:
+        def done(self) -> bool:
+            return False
+
+    session._turn_task = _LiveTask()  # type: ignore[assignment]
+    assert session.turn_running
+    cancelled: list[bool] = []
+    session._cancel_turn = lambda: cancelled.append(True)  # type: ignore[method-assign]
+    session._refresh = lambda: None  # type: ignore[method-assign]
+    session.state.draft = "a queued draft to discard"
+    session.state.caret = len(session.state.draft)
+
+    session.handle_key("esc")
+    assert session.state.draft == ""
+    assert session.state.caret == 0
+    assert cancelled == []
+
+    session.handle_key("esc")
+    assert cancelled == [True]
+    session._running = False
+
+
+def test_queue_dock_height_is_stable_under_scrolling() -> None:
+    """Regression (mirrors the idle prompt): the dock's earlier/later hint
+    rows toggled with scroll position, resizing the block and shifting rows
+    under a stationary mouse. Rendered height must not depend on caret."""
+    draft = " ".join(f"word{index}" for index in range(200))
+
+    def height(state: QueueUIState) -> int:
+        return len(_render(state, PromptQueue()).splitlines())
+
+    heights = {
+        height(QueueUIState(draft=draft, caret=caret))
+        for caret in (0, len(draft) // 3, len(draft) // 2, len(draft))
+    }
+    assert len(heights) == 1
+
+
+def test_wheel_over_the_draft_never_releases_to_the_terminal() -> None:
+    """Wheel over the dock block belongs to the dock: over a short draft it
+    must not hand the wheel to the terminal's scrollback (which scrolls the
+    chat behind the prompt), and over a wrapped draft it scrolls the draft."""
+    session = QueueInputSession(
+        console=Console(file=StringIO(), width=60, no_color=True),
+        queue=PromptQueue(),
+    )
+    session._running = True
+    released: list[bool] = []
+    session._reader = SimpleNamespace(  # type: ignore[assignment]
+        release_mouse=lambda: released.append(True) or True,
+        grab_mouse=lambda: None,
+    )
+    session.dock.live = SimpleNamespace(  # type: ignore[assignment]
+        _live_render=SimpleNamespace(_shape=(60, 4)),
+        update=lambda *_args, **_kwargs: None,
+    )
+
+    async def scenario() -> None:
+        # Short draft: wheel over the dock is swallowed, nothing released.
+        session.state.draft = "short"
+        session.state.caret = len("short")
+        session._handle_mouse(MouseEvent("wheel", 5, 3, wheel=1, cursor_row=4))
+        assert not session._mouse_released
+        assert released == []
+        # Wrapped draft: wheel-up moves the caret up a row.
+        draft = " ".join(f"word{index}" for index in range(200))
+        session.state.draft = draft
+        session.state.caret = len(draft)
+        session._handle_mouse(MouseEvent("wheel", 5, 3, wheel=1, cursor_row=4))
+        assert session.state.caret < len(draft)
+        assert not session._mouse_released
+        assert released == []
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        session._running = False
+
+
 def test_wheel_up_without_a_releasable_reader_does_not_open_a_view() -> None:
     session = QueueInputSession(
         console=Console(file=StringIO(), width=60, no_color=True),
@@ -1344,11 +1509,15 @@ def test_clicking_the_draft_places_the_caret() -> None:
     session.state.draft = "hello world"
     session.state.caret = 11
     session.dock.live = SimpleNamespace(
-        _live_render=SimpleNamespace(_shape=(60, 1)),
+        _live_render=SimpleNamespace(_shape=(60, 5)),
         update=lambda *_args, **_kwargs: None,
     )
     try:
-        session._handle_mouse(MouseEvent("press", 20, 5, 0, 0, cursor_row=5))
+        # Bordered fixed-height block (5 painted rows: top border, earlier
+        # hint, input row, later hint, bottom border) ending at row 5
+        # starts at row 1; screen row 3 is the input row, and column 22
+        # (minus border+padding) lands the caret after "hel".
+        session._handle_mouse(MouseEvent("press", 22, 3, 0, 0, cursor_row=5))
         assert session.state.caret == 3
     finally:
         session._running = False

@@ -4,11 +4,19 @@ The measurement uses Rich itself, so the caret the user sees and the cell a
 mouse click lands on are computed with the same wrapping rules. ``prefix`` is
 the visible prompt prefix (for example ``"You › "``); it is rendered before the
 text and shifts every cell to the right.
+
+Performance: a long paste used to cost a full Rich render per measurement —
+dozens per scroll keypress (``index_at_cell`` binary-searched with a render
+per probe), which made scrolling a large prompt feel hung. The layout is now
+computed once per (text, width) with a single ``Text.wrap`` pass and cached;
+caret cells and click indices are derived from the wrapped lines' offsets in
+O(rows + line) instead of O(renders × text).
 """
 
 from __future__ import annotations
 
 import io
+from functools import lru_cache
 
 from rich.cells import cell_len
 from rich.console import Console
@@ -36,6 +44,41 @@ def _caret_line(text: str, index: int, prefix: str) -> Text:
     line.append(CARET)
     line.append(text[index:])
     return line
+
+
+@lru_cache(maxsize=8)
+def _layout(text: str, prefix: str, width: int) -> tuple[tuple[str, ...], tuple[int, ...]]:
+    """Wrapped rows of ``prefix + text`` and each row's start offset.
+
+    One ``Text.wrap`` pass (Rich's own word wrap, so rows match the render
+    exactly). Rows are plain strings; offsets index into ``prefix + text``
+    by character. Tabs expand to 8 inside wrap, exactly as the render does.
+    """
+
+    width = max(1, width)
+    combined = prefix + text
+    lines = Text(combined).wrap(_console(width), width)
+    rows = tuple(line.plain for line in lines) or ("",)
+    offsets: list[int] = []
+    position = 0
+    for row in rows:
+        offsets.append(position)
+        position += len(row)
+    return rows, tuple(offsets)
+
+
+def _rows_and_offsets(
+    text: str, prefix: str, width: int
+) -> tuple[tuple[str, ...], tuple[int, ...]]:
+    return _layout(text, prefix, width)
+
+
+def layout_rows(
+    text: str, prefix: str, width: int
+) -> tuple[tuple[str, ...], tuple[int, ...]]:
+    """Wrapped rows and start offsets for ``prefix + text`` (cached)."""
+
+    return _rows_and_offsets(text, prefix, width)
 
 
 def split_rows(line: Text, *, width: int) -> list[Text]:
@@ -68,6 +111,35 @@ def window_top(row: int, total: int, limit: int) -> int:
     return max(0, min(start, max(0, total - limit)))
 
 
+def _cell_of_offset(offset: int, rows: tuple[str, ...], offsets: tuple[int, ...]) -> tuple[int, int]:
+    """(row, column) of character offset ``offset`` in the wrapped layout."""
+
+    for index, start in enumerate(offsets):
+        end = start + len(rows[index])
+        if offset < end or index == len(rows) - 1:
+            return index, cell_len(rows[index][: max(0, offset - start)])
+    return 0, 0
+
+
+def caret_cell(text: str, index: int, *, prefix: str, width: int) -> tuple[int, int]:
+    """Visual ``(row, column)`` of the caret at ``index``."""
+
+    index = max(0, min(len(text), index))
+    rows, offsets = _rows_and_offsets(text, prefix, width)
+    # The caret glyph sits at text offset `index`, i.e. combined offset
+    # len(prefix) + index. A caret at a row boundary belongs to the row it
+    # starts (Rich paints the glyph there), except at the very end.
+    return _cell_of_offset(len(prefix) + index, rows, offsets)
+
+
+def caret_row_count(text: str, index: int, *, prefix: str, width: int) -> tuple[int, int]:
+    """Painted row the caret sits on, and how many rows the text wraps onto."""
+
+    rows, _offsets = _rows_and_offsets(text, prefix, width)
+    row, _column = caret_cell(text, index, prefix=prefix, width=width)
+    return row, len(rows)
+
+
 def move_caret_row(
     text: str, index: int, delta: int, *, prefix: str, width: int
 ) -> int:
@@ -76,46 +148,12 @@ def move_caret_row(
     index = max(0, min(len(text), index))
     if delta == 0:
         return index
-    row, column = _caret_cell(text, index, prefix, width)
-    rows = split_rows(_caret_line(text, index, prefix), width=width)
+    rows, offsets = _rows_and_offsets(text, prefix, width)
+    row, column = _cell_of_offset(len(prefix) + index, rows, offsets)
     target = row + delta
     if target < 0 or target >= len(rows):
         return index
     return index_at_cell(text, target, column, prefix=prefix, width=width)
-
-
-def _caret_cell(
-    text: str, index: int, prefix: str, width: int
-) -> tuple[int, int]:
-    """Cell of the caret glyph in the exact rendered prompt."""
-
-    width = max(1, width)
-    index = max(0, min(len(text), index))
-    line = _caret_line(text, index, prefix)
-    console = _console(width)
-    lines = console.render_lines(line, console.options.update(width=width), pad=False)
-    for row, segments in enumerate(lines):
-        column = 0
-        for segment in segments:
-            marker = segment.text.find(CARET)
-            if marker >= 0:
-                return row, column + cell_len(segment.text[:marker])
-            column += segment.cell_length
-    # An empty render cannot happen (the caret is always one cell), but a
-    # defensive fallback keeps a click from crashing the prompt.
-    return 0, len(prefix)
-
-
-def caret_cell(text: str, index: int, *, prefix: str, width: int) -> tuple[int, int]:
-    """Visual ``(row, column)`` of the caret at ``index``."""
-
-    return _caret_cell(text, index, prefix, width)
-
-
-def _after(
-    position: tuple[int, int], target: tuple[int, int]
-) -> bool:
-    return position > target
 
 
 def index_at_cell(
@@ -126,36 +164,38 @@ def index_at_cell(
     prefix: str,
     width: int,
 ) -> int:
-    """Index nearest to a clicked cell inside the prompt block.
-
-    Caret positions are ordered, so a binary search finds the last index whose
-    cell is at or before the click. The neighbouring index wins when the click
-    is closer to it.
-    """
+    """Index nearest to a clicked cell inside the prompt block."""
 
     if not text:
         return 0
-    target = (max(0, row), max(0, column))
-    low, high = 0, len(text)
-    while low < high:
-        middle = (low + high + 1) // 2
-        if _after(_caret_cell(text, middle, prefix, width), target):
-            high = middle - 1
-        else:
-            low = middle
-    best = low
-    if best < len(text):
-        current = _caret_cell(text, best, prefix, width)
-        following = _caret_cell(text, best + 1, prefix, width)
-        if _distance(following, target) < _distance(current, target):
-            best += 1
-    return best
-
-
-def _distance(position: tuple[int, int], target: tuple[int, int]) -> tuple[int, int]:
-    row, column = position
-    target_row, target_column = target
-    return (abs(row - target_row), abs(column - target_column))
+    rows, offsets = _rows_and_offsets(text, prefix, width)
+    row = max(0, min(row, len(rows) - 1))
+    line = rows[row]
+    start = offsets[row]
+    # Walk the row's characters once: find the index whose caret cell is at
+    # or just past the click column, preferring the nearer neighbour (the
+    # same tie-break the old binary search used).
+    best_offset = start
+    best_distance: tuple[int, int] | None = None
+    cells = 0
+    for position, char in enumerate(line):
+        char_width = cell_len(char) or 1
+        distance = (0, abs(cells - column))
+        if best_distance is None or distance < best_distance:
+            best_distance = distance
+            best_offset = start + position
+        cells += char_width
+        if cells > column:
+            # The next index's caret is at `cells`; it wins only if nearer.
+            if abs(cells - column) < (best_distance[1] if best_distance else 0):
+                best_offset = start + position + 1
+            break
+    else:
+        # Clicked past the row's end: the row's last index (or the text end).
+        if column >= cells:
+            best_offset = start + len(line)
+    # Convert combined offset -> text index (prefix occupies the head).
+    return max(0, min(len(text), best_offset - len(prefix)))
 
 
 def clamp_index(text: str, column: int, *, prefix_cells: int) -> int:
@@ -189,8 +229,10 @@ __all__ = [
     "CARET",
     "block_row",
     "caret_cell",
+    "caret_row_count",
     "clamp_index",
     "index_at_cell",
+    "layout_rows",
     "move_caret_row",
     "split_rows",
     "window_top",

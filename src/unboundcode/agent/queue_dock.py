@@ -258,6 +258,12 @@ def reasoning_height(
     return 1 + (1 if trimmed else 0) + len(lines)
 
 
+def _draft_inner_width(width: int) -> int:
+    """Usable width inside the bordered draft box (border + padding)."""
+
+    return max(24, width - 4)
+
+
 def _collapsed_draft_row(
     state: QueueUIState,
     width: int,
@@ -267,7 +273,8 @@ def _collapsed_draft_row(
     if state.status:
         row += 1
     row += reference_height(state, terminal_height)
-    return row + suggestion_panel_height(state)
+    # +2 for the draft box's top border and always-reserved earlier-hint row.
+    return row + suggestion_panel_height(state) + 2
 
 
 def _wrap_draft(text: str, width: int, first_width: int) -> list[tuple[int, str]]:
@@ -673,6 +680,31 @@ def _reduce_collapsed(
         state.mention_index = 0
         state.mention_navigated = False
         return state
+    inner = _draft_inner_width(width) if width is not None else None
+    if key in ("pgup", "pgdn") and inner is not None:
+        # Page the draft a window at a time (mirrors the idle prompt).
+        # _move_draft_row mutates in place, so compare against the caret
+        # captured before each step.
+        step = -1 if key == "pgup" else 1
+        for _ in range(DRAFT_MAX_ROWS):
+            before = state.caret
+            state = _move_draft_row(state, step, inner)
+            if state.caret == before:
+                break
+        return state
+    if key in ("up", "down") and inner is not None:
+        # A wrapped draft scrolls with the caret first (shell convention,
+        # same as the idle prompt): Up/Down move between the draft's rows,
+        # and only at the first/last row do they recall submitted prompts.
+        # History used to win unconditionally here too, which left a long
+        # queued draft unscrollable whenever any history existed.
+        rows, _top, current = draft_layout(state, inner)
+        delta = -1 if key == "up" else 1
+        at_edge = (delta < 0 and current == 0) or (
+            delta > 0 and current >= len(rows) - 1
+        )
+        if not at_edge:
+            return _move_draft_row(state, delta, inner)
     if key in ("up", "down") and history is not None:
         recalled = (
             history.up(state.draft) if key == "up" else history.down()
@@ -686,8 +718,8 @@ def _reduce_collapsed(
             state.mention_navigated = False
             state.mention_dismissed = False
             return state
-    if key in ("up", "down") and width is not None:
-        return _move_draft_row(state, -1 if key == "up" else 1, width)
+    if key in ("up", "down") and inner is not None:
+        return _move_draft_row(state, -1 if key == "up" else 1, inner)
     # Any edit invalidates the highlighted suggestion.
     state.command_index = 0
     state.command_navigated = False
@@ -914,15 +946,23 @@ def render_dock(
         # The input row stays on screen for the whole turn, even when nothing
         # has been typed yet: the box is where the user queues their next
         # prompt or runs a command, not a notice that appears on first keypress.
+        # Bordered, fixed-height box (mirrors the idle prompt): border rows
+        # plus both always-reserved hint rows, so scrolling/typing never
+        # resizes it or shifts rows under a stationary mouse.
         line = Table.grid(expand=True)
         line.add_column(ratio=1)
         line.add_column(justify="right", no_wrap=True, vertical="top")
         left = Text(no_wrap=True)
-        rows, top, current_row = draft_layout(state, columns)
+        rows, top, current_row = draft_layout(state, _draft_inner_width(columns))
         last = min(len(rows), top + DRAFT_MAX_ROWS)
+        # Fixed-height block (mirrors the idle prompt): both hint rows are
+        # always reserved, blank when nothing is hidden on that side, so
+        # scrolling never shifts the rows under a stationary mouse.
         if top:
             hidden = "line" if top == 1 else "lines"
             left.append(f"  … {top} earlier {hidden}\n", style="dim")
+        else:
+            left.append("\n")
         for index in range(top, last):
             start, text = rows[index]
             left.append(
@@ -942,12 +982,16 @@ def render_dock(
         if hidden:
             noun = "line" if hidden == 1 else "lines"
             left.append(f"\n  … {hidden} later {noun}", style="dim")
+        else:
+            left.append("\n")
         if not state.draft:
             left.append(" type a prompt, or / for commands", style="dim")
         line.add_row(
             left, Text(f"Queue {count} · Alt+Q", style="dim", no_wrap=True)
         )
-        parts.append(line)
+        parts.append(
+            Panel(line, border_style="cyan", padding=(0, 1))
+        )
     else:
         rows = Table.grid(padding=(0, 1))
         rows.add_column(no_wrap=True)
@@ -1206,6 +1250,14 @@ class QueueInputSession:
     def draft(self) -> str:
         return self.state.draft
 
+    def _draft_scrollable(self) -> bool:
+        """True when the draft wraps beyond the dock's visible rows."""
+
+        rows, _top, _current = draft_layout(
+            self.state, _draft_inner_width(self.console.width)
+        )
+        return len(rows) > DRAFT_MAX_ROWS
+
     def start(self) -> None:
         """Start the dock, key reader, and consumer task."""
 
@@ -1355,6 +1407,25 @@ class QueueInputSession:
             # scroll consumes them, so the expanded queue does not collapse
             # under the reader mid-scroll.
             self.state.last_view_key_at = time.monotonic()
+        if (
+            key in ("pgup", "pgdn")
+            and not self.state.expanded
+            and not self._hold_mode
+            and self._draft_scrollable()
+        ):
+            # Page a wrapped draft itself, before the frame claims the key
+            # for chat scrolling or the history view below swallows PgUp
+            # (mirrors the idle prompt's routing). A short draft falls
+            # through to both, as before.
+            self.state = reduce_queue_key(
+                self.state,
+                self.queue,
+                key,
+                width=self.console.width,
+                history=self.input_history,
+            )
+            self._refresh()
+            return
         frame = get_frame()
         if (
             frame is not None
@@ -1387,9 +1458,11 @@ class QueueInputSession:
         if key == "interrupt":
             self._request_cancel()
             return
-        if key == "esc" and self.turn_running:
+        if key == "esc" and self.turn_running and not self.state.draft:
             # Escape stops the model but leaves the chat open: unlike Ctrl+C
-            # there is no second press that closes the session.
+            # there is no second press that closes the session. With a draft
+            # present, Esc clears the draft instead (mirrors the idle
+            # prompt); a second Esc on the now-empty draft stops the turn.
             self._cancel_turn()
             return
         if key == "alt_t":
@@ -1665,6 +1738,28 @@ class QueueInputSession:
         # The frame paints the highlight from its row model; the console
         # attribute overlay is only needed when there is no frame.
         self._screen_selection.set_highlight(not framed)
+        if framed and event.action == "wheel" and not self.state.expanded:
+            # Wheel anywhere over the dock block belongs to the dock: it
+            # scrolls the draft (caret follows), and at the draft's edges it
+            # simply does nothing. The frame must never see wheel events
+            # from over the dock, or the chat behind it scrolls while the
+            # reader is aiming at the prompt. Claiming the whole block —
+            # not just the draft rows — makes the target insensitive to
+            # exact row geometry while the block repaints.
+            assert frame is not None
+            candidate = event.y - 1 - frame.bottom_top
+            height = self.dock.height
+            if 0 <= candidate < height:
+                if self.state.draft:
+                    self.state = reduce_queue_key(
+                        self.state,
+                        self.queue,
+                        "up" if event.wheel > 0 else "down",
+                        width=self.console.width,
+                        history=self.input_history,
+                    )
+                    self._refresh()
+                return
         if framed:
             assert frame is not None
             if frame.handle_mouse(event):
@@ -1675,6 +1770,31 @@ class QueueInputSession:
             if self._mouse_released:
                 # Reports from the terminal that were already in flight.
                 return
+            if not framed and not self.state.expanded:
+                # Unframed: wheel anywhere over the dock block belongs to
+                # the dock (scrolls the draft; a no-op at its edges and over
+                # the dock's other rows), never to the terminal's scrollback
+                # behind it.
+                dock_height = self.dock.height
+                candidate = block_row(event.y, event.cursor_row, dock_height)
+                if candidate is not None and 0 <= candidate < dock_height:
+                    if self.state.draft:
+                        self.state = reduce_queue_key(
+                            self.state,
+                            self.queue,
+                            "up" if event.wheel > 0 else "down",
+                            width=self.console.width,
+                            history=self.input_history,
+                        )
+                        self._refresh()
+                    return
+            if not framed and self.state.expanded:
+                # Expanded queue: wheel over the dock block is the dock's,
+                # not the terminal's scrollback behind it.
+                dock_height = self.dock.height
+                candidate = block_row(event.y, event.cursor_row, dock_height)
+                if candidate is not None and 0 <= candidate < dock_height:
+                    return
             if self.history_partial and event.wheel > 0:
                 # A resumed transcript printed only its newest turns; the
                 # terminal's scrollback has nothing more to show, so the
@@ -1719,14 +1839,18 @@ class QueueInputSession:
                 return
             draft_row = _collapsed_draft_row(self.state, width, terminal_height)
             if self.state.draft and event.action in ("press", "drag"):
-                rows, top, _ = draft_layout(self.state, width)
+                rows, top, _ = draft_layout(
+                    self.state, _draft_inner_width(width)
+                )
                 visible = min(len(rows) - top, DRAFT_MAX_ROWS)
-                hit = row - draft_row - (1 if top else 0)
+                # _collapsed_draft_row already includes the top border and
+                # earlier-hint rows above the first draft row.
+                hit = row - draft_row
                 if 0 <= hit < visible:
                     start, text = rows[top + hit]
                     self.state.caret = start + clamp_index(
                         text,
-                        event.x - 1,
+                        max(0, event.x - 1 - 2),
                         prefix_cells=DRAFT_PREFIX_CELLS,
                     )
                     self._refresh()

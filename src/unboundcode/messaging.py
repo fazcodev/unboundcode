@@ -1783,16 +1783,6 @@ class Messenger:
         owner = self._owner_chat_ids.get(platform)
         return bool(owner) and owner == chat_id
 
-    def auto_register(self, platform: Platform, chat_id: str) -> bool:
-        """Register a chat only when auto-registration was explicitly enabled."""
-        if not self._auto_register:
-            return False
-        if chat_id in self._registered_chats.get(platform, set()):
-            return False  # Already registered
-        self.register_chat(platform, chat_id)
-        logger.info(f"Auto-registered {platform.value} chat: {chat_id}")
-        return True
-
     def pairing_full(self, platform: Platform, chat_id: str) -> bool:
         """True when pairing this chat would go over the paired-chat limit."""
 

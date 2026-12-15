@@ -328,14 +328,26 @@ def apply_relevance_floor(
     strong hits (see _is_strong_hit), always preserving at least the top
     ``min_strong`` hits so a genuinely thin query still surfaces its best
     match. Order and ranks are preserved (ranks reassigned).
+
+    Two guards keep the floor from eating recall it cannot judge:
+    - When every query term is common (a one-word query like "widget"),
+      term counts cannot separate signal from noise — all hits share the
+      same single term — so the list is returned unchanged. The floor
+      only bites when the query carries at least two distinct terms.
+    - Pending notes are session-local visibility, not recall results;
+      they are never dropped here (render_part caps them separately).
     """
 
     if not enabled or len(hits) <= max(1, int(min_strong)):
         return hits
+    if max(int(getattr(hit, "matched_terms", 0) or 0) for hit in hits) < 2:
+        return hits
     keep_at_least = max(1, int(min_strong))
     kept: list[Any] = []
     for index, hit in enumerate(hits):
-        if index < keep_at_least or _is_strong_hit(hit):
+        fact = getattr(hit, "fact", None)
+        is_pending = str(getattr(fact, "status", "") or "") == "pending"
+        if index < keep_at_least or is_pending or _is_strong_hit(hit):
             kept.append(hit)
     if len(kept) == len(hits):
         return hits

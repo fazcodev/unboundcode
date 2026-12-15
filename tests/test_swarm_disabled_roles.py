@@ -115,7 +115,17 @@ def test_only_optional_specialists_offer_a_disable_row() -> None:
             assert kinds == ["default", "best", "browse"], role
 
 
-def test_choosing_a_model_reenables_a_disabled_role() -> None:
+def test_choosing_a_model_reenables_a_disabled_role(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Hermetic effort ladder: _open_effort clears the confirmation message
+    # when the picked model accepts effort; whether "two/model" does
+    # depends on the host's LiteLLM table. Stub it to the no-effort case
+    # so the plain confirmation stands (the effort-step path is covered
+    # by the effort-menu tests).
+    monkeypatch.setattr(
+        "unboundcode.autonomous.swarm_models.effort_levels", lambda *a, **k: ()
+    )
     state = _focus_role(_state(disabled_roles={"debugger"}), "debugger")
     state = reduce_key(state, "right")
     state = reduce_key(state, "up")  # enable row -> browse row

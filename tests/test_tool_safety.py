@@ -157,6 +157,10 @@ def test_empty_file_reads_successfully_with_hash(backend, tool_repo, executor_fo
 def test_crlf_round_trip(backend, tool_repo, executor_for):
     executor_for(tool_repo)
     target = tool_repo / "crlf.txt"
+    # Write CRLF bytes explicitly: the fixture is stored LF in git and only
+    # becomes CRLF via Windows autocrlf checkout, so on macOS/Linux runners
+    # the copied fixture is LF and this test must not depend on that.
+    target.write_bytes(b"first\r\nsecond\r\n")
     read = _run(FileReadTool().execute(path=str(target)))
     assert read.success
 
@@ -170,6 +174,8 @@ def test_crlf_round_trip(backend, tool_repo, executor_for):
     )
     assert result.success, result.error
     assert result.metadata["match"] == "exact"
+    # CRLF round-trips on every platform (the edit tool preserves the
+    # file's dominant line ending instead of normalizing to the host's).
     assert target.read_bytes() == b"first\r\nchanged\r\n"
 
 

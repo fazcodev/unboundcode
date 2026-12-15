@@ -194,6 +194,18 @@ async def test_free_model_best_role_gets_second_highest_effort(
     monkeypatch.setattr(
         swarm_model_plan, "free_tier_providers", lambda settings: frozenset()
     )
+    # Hermetic effort ladder: effort_levels() depends on the installed
+    # LiteLLM table / live OpenRouter catalog, which differ per machine
+    # (empty on a clean CI runner). Stub it so the policy is tested, not
+    # the environment's model database.
+    _ladder = ("minimal", "low", "medium", "high")
+    monkeypatch.setattr(
+        swarm_model_plan,
+        "effort_levels",
+        lambda model_id, provider=None: _ladder
+        if model_id in ("free-one:free", "gpt-6-astra")
+        else (),
+    )
 
     def _route(provider: str, model_id: str) -> TierRoute:
         return TierRoute(provider=provider, model_id=model_id)
@@ -244,12 +256,12 @@ async def test_free_model_best_role_gets_second_highest_effort(
     )
 
     # Free model: planner said minimal, policy overrides to second-highest.
-    free_levels = __import__("unboundcode.reasoning", fromlist=["effort_levels"]).effort_levels(
-        "free-one:free", "openrouter"
-    )
-    if len(free_levels) >= 2:
-        assert plan.assignments["coder"].effort == free_levels[-2]
-        # Planner/researcher on the same free model get the policy too.
+    # pick_tier1 prefers the Tier 1 paid entry for planner/researcher, so
+    # the planner assertion only applies when the tier-1 pick IS the free
+    # model; the coder assertion (selector pick) always applies.
+    free_levels = ("minimal", "low", "medium", "high")
+    assert plan.assignments["coder"].effort == free_levels[-2]
+    if plan.assignments["planner"].model_id == "free-one:free":
         assert plan.assignments["planner"].effort == free_levels[-2]
     # Paid model: planner's task-based pick stands.
     assert plan.assignments["tester"].effort == "low"

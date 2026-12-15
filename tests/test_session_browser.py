@@ -73,9 +73,13 @@ def test_sessions_are_grouped_by_project_newest_first(store, tmp_path) -> None:
     labels = list(groups)
     assert labels[0].endswith("two")
     assert labels[1].endswith("one")
-    # The temp directory lives under the home directory on Windows, so the
-    # label is folded to "~" and every group is still keyed by its project.
-    assert all(label.startswith("~") or ":" in label for label in labels)
+    # Labels fold home to "~" on Windows and stay absolute elsewhere
+    # ("/private/..." on macOS, "C:\\..." on Windows) — either way every
+    # group is keyed by its project path.
+    assert all(
+        label.startswith("~") or label.startswith("/") or ":" in label
+        for label in labels
+    )
     one = groups[labels[1]][0]
     assert one["message_count"] == 2
 

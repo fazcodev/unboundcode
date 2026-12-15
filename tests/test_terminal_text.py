@@ -67,3 +67,29 @@ def test_block_row_tolerates_a_cursor_one_past_the_block() -> None:
 def test_block_row_needs_a_cursor_position() -> None:
     assert block_row(10, None, 3) is None
     assert block_row(10, 10, 0) is None
+
+
+def test_large_text_measurement_stays_fast() -> None:
+    """Regression: every measurement used to re-render the whole draft
+    through Rich (dozens of renders per scroll keypress), so scrolling a
+    large paste took ~400ms per key. The cached layout must keep the
+    scroll/click path in the low milliseconds regardless of draft size."""
+
+    import time
+
+    from unboundcode.agent.terminal_text import (
+        caret_row_count,
+        move_caret_row,
+    )
+
+    text = " ".join(f"word{index}" for index in range(6000))
+    assert len(text) > 50_000
+    # Warm the layout cache, then time a full scroll step + click mapping.
+    caret_row_count(text, len(text), prefix=PREFIX, width=80)
+    start = time.perf_counter()
+    for _ in range(20):
+        caret_row_count(text, len(text), prefix=PREFIX, width=80)
+        move_caret_row(text, len(text), -1, prefix=PREFIX, width=80)
+        index_at_cell(text, 100, 40, prefix=PREFIX, width=80)
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.5, f"scroll measurements took {elapsed:.2f}s for 20 rounds"

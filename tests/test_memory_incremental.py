@@ -154,7 +154,7 @@ def test_pending_notes_stay_inside_the_item_limit(
         session_id="agent:main:limit",
     )
     part = MemoryContextBuilder(service, session_id="agent:main:limit").build(
-        "widget"
+        "the widget subsystem"
     )
     assert part is not None
     assert len(part.facts) <= 8

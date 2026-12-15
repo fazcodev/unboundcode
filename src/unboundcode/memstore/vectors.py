@@ -138,6 +138,19 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _sha256_normalized(path: Path) -> str:
+    """SHA-256 with CRLF normalized to LF (text model files only).
+
+    A Windows checkout with core.autocrlf converts LF JSON/text files to
+    CRLF, which changes their bytes and breaks the manifest hashes even
+    though the content is identical. Normalizing line endings makes
+    verification checkout-independent; binary files (the .onnx weights)
+    are never normalized — see _verify_model_dir.
+    """
+    data = path.read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
+
+
 _VERIFIED_MODELS: dict[tuple[str, int], bool] = {}
 _VERIFY_LOCK = threading.Lock()
 
@@ -173,7 +186,12 @@ def _verify_model_dir(directory: Path) -> dict[str, Any]:
             path = directory / str(name)
             if not path.is_file():
                 raise EmbedderUnavailableError(f"model file is missing: {name}")
-            actual = _sha256(path)
+            # Binary weights are hashed byte-exact; text/JSON model files
+            # tolerate checkout line-ending conversion (CRLF vs LF).
+            if str(name).endswith(".onnx"):
+                actual = _sha256(path)
+            else:
+                actual = _sha256_normalized(path)
             if actual != expected:
                 raise EmbedderUnavailableError(
                     f"model file failed SHA-256: {name}"

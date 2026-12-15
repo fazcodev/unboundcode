@@ -69,9 +69,11 @@ def test_floor_drops_weak_keeps_strong_and_top() -> None:
 
 
 def test_floor_min_strong_preserves_top_n() -> None:
-    hits = [_hit(1), _hit(2), _hit(3)]
+    # A strong hit exists (so the floor is active), but the top two are
+    # preserved regardless of their own strength.
+    hits = [_hit(1), _hit(2), _hit(3, matched_terms=2), _hit(4)]
     kept = apply_relevance_floor(hits, min_strong=2)
-    assert [h.fact.id for h in kept] == [1, 2]
+    assert [h.fact.id for h in kept] == [1, 2, 3]
 
 
 def test_floor_disabled_returns_hits_unchanged() -> None:

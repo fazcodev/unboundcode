@@ -172,27 +172,30 @@ def test_ctrl_delete_removes_the_next_word() -> None:
 
 
 def test_clicking_the_prompt_places_the_caret() -> None:
+    # Bordered box: row 0 = top border, row 1 = always-reserved
+    # earlier-lines hint, row 2 = the single input row of a short prompt.
+    # Columns shift by 2 (border + padding).
     state = PromptState(text="hello world", caret=11)
     state = reduce_prompt_mouse(
-        state, Pointer("press", 0, 8, 0), width=80
+        state, Pointer("press", 2, 10, 0), width=80
     )
     assert state.caret == 2
     # A click below the one-line prompt is not a text position.
     unchanged = reduce_prompt_mouse(
-        state, Pointer("press", 4, 8, 0), width=80
+        state, Pointer("press", 6, 10, 0), width=80
     )
     assert unchanged.caret == 2
 
 
 def test_dragging_the_prompt_selects_and_copies_on_release() -> None:
     state = PromptState(text="hello world", caret=11)
-    state = reduce_prompt_mouse(state, Pointer("press", 0, 8, 0), width=80)
-    state = reduce_prompt_mouse(state, Pointer("drag", 0, 11, 0), width=80)
+    state = reduce_prompt_mouse(state, Pointer("press", 2, 10, 0), width=80)
+    state = reduce_prompt_mouse(state, Pointer("drag", 2, 13, 0), width=80)
     assert state.selection == (2, 5)
     # Dragging below the one-line prompt extends to the end of the text.
     below = reduce_prompt_mouse(state, Pointer("drag", 7, 79, 0), width=80)
     assert below.selection == (2, 11)
-    state = reduce_prompt_mouse(state, Pointer("release", 0, 11, 0), width=80)
+    state = reduce_prompt_mouse(state, Pointer("release", 2, 13, 0), width=80)
     assert state.copied == "llo"
     assert state.notice == "Copied 3 characters"
 
@@ -227,11 +230,15 @@ def test_read_line_inserts_a_paste_instead_of_submitting_it(monkeypatch) -> None
 
 
 def test_read_line_places_the_caret_from_a_mouse_click(monkeypatch) -> None:
+    # Bordered fixed-height block (8 painted rows incl. reserved info/gauge
+    # blanks): the input row is block row 2. Screen row 1 with the cursor
+    # anchored at row 6 maps to block row 2; column 10 minus border+padding
+    # (2) lands after "a".
     keys: list[object] = [
         "a",
         "b",
         "c",
-        MouseEvent("press", 8, 1, 0, 0, cursor_row=1),
+        MouseEvent("press", 10, 1, 0, 0, cursor_row=6),
         "X",
         "enter",
     ]
@@ -448,7 +455,10 @@ def _render(renderable: object) -> str:
 
 def _caret_row(state: PromptState) -> int:
     return caret_cell(
-        state.text, state.caret, prefix=chat_prompt.PROMPT_PREFIX, width=80
+        state.text,
+        state.caret,
+        prefix=chat_prompt.PROMPT_PREFIX,
+        width=chat_prompt._inner_width(80),
     )[0]
 
 
@@ -480,6 +490,283 @@ def test_long_prompt_shows_a_window_with_earlier_and_later_hints() -> None:
     )
     assert "earlier lines" in end
     assert "word199" in end
+
+
+def test_up_down_scroll_the_current_prompt_before_recalling_history() -> None:
+    """A wrapped prompt scrolls with the caret first; history is recalled
+    only once the caret reaches the first/last row (shell convention)."""
+    history = PromptHistory()
+    history.remember("an earlier prompt")
+    text = " ".join(f"word{index}" for index in range(80))
+    state = PromptState(text=text, caret=len(text))
+    bottom = _caret_row(state)
+    assert bottom > chat_prompt.PROMPT_MAX_ROWS
+
+    # Up moves the caret up a row; the text is untouched and history is
+    # not recalled while the caret can still move within it.
+    state = reduce_prompt_key(state, "up", width=80, input_history=history)
+    assert state.text == text
+    assert _caret_row(state) == bottom - 1
+    state = reduce_prompt_key(state, "down", width=80, input_history=history)
+    assert state.text == text
+    assert _caret_row(state) == bottom
+
+    # At the last row, Down has nowhere to go in the text: it restores the
+    # draft (here the text itself was the draft saved by the first recall).
+    # Walk to the top row first, then Up recalls the earlier prompt.
+    state = PromptState(text=text, caret=0)
+    assert _caret_row(state) == 0
+    state = reduce_prompt_key(state, "up", width=80, input_history=history)
+    assert state.text == "an earlier prompt"
+
+
+def test_pgup_pgdn_page_through_a_long_prompt() -> None:
+    text = " ".join(f"word{index}" for index in range(200))
+    state = PromptState(text=text, caret=len(text))
+    bottom = _caret_row(state)
+    assert bottom > 2 * chat_prompt.PROMPT_MAX_ROWS
+
+    state = reduce_prompt_key(state, "pgup", width=80)
+    assert _caret_row(state) == bottom - chat_prompt.PROMPT_MAX_ROWS
+    state = reduce_prompt_key(state, "pgdn", width=80)
+    assert _caret_row(state) == bottom
+
+
+class _FakeFrame:
+    """Minimal framed-mode double: records what the frame would consume."""
+
+    active = True
+
+    def __init__(self, bottom_top: int = 20, bottom_rows: int = 8) -> None:
+        self.bottom_top = bottom_top
+        self.bottom_rows = bottom_rows
+        self.consumed_mouse: list[object] = []
+        self.consumed_keys: list[str] = []
+
+    def set_bottom(self, _bottom) -> None:
+        pass
+
+    def repaint(self) -> None:
+        pass
+
+    def clear_selection(self) -> None:
+        pass
+
+    def clear_notice(self) -> None:
+        pass
+
+    def handle_key(self, key: str) -> bool:
+        self.consumed_keys.append(key)
+        return key in ("pgup", "pgdn")
+
+    def handle_mouse(self, event) -> bool:
+        self.consumed_mouse.append(event)
+        return event.action == "wheel"
+
+    def take_exit_request(self) -> bool:
+        return False
+
+
+def _framed_read_line(monkeypatch, keys, frame: _FakeFrame, **kwargs) -> str:
+    monkeypatch.setattr(chat_prompt, "KeyReader", lambda **_kw: FakeReader(keys))
+    monkeypatch.setattr(chat_prompt, "_interactive", lambda: True)
+    monkeypatch.setattr(chat_prompt, "get_frame", lambda: frame)
+    console = Console(file=StringIO(), force_terminal=True, width=80, height=24)
+    return chat_prompt.read_line(console, **kwargs)
+
+
+def test_framed_wheel_over_a_long_prompt_scrolls_the_prompt(monkeypatch) -> None:
+    """Regression: the frame ate every wheel event for chat scrolling, so
+    wheel-over-prompt never reached the prompt. A wrapped prompt must now
+    claim the wheel before the frame sees it."""
+    text = " ".join(f"word{index}" for index in range(80))
+    frame = _FakeFrame(bottom_top=20, bottom_rows=8)
+    # Wheel-up over the prompt block (screen row 22 -> block row 1), then a
+    # marker: it must land one row above the end, not at the end.
+    keys: list[object] = [
+        PasteEvent(text),
+        MouseEvent("wheel", 5, 22, wheel=1),
+        "Z",
+        "enter",
+    ]
+    result = _framed_read_line(monkeypatch, keys, frame)
+    assert "Z" in result
+    assert not result.endswith("Z")
+    assert frame.consumed_mouse == []
+
+
+def test_framed_wheel_over_a_short_prompt_never_scrolls_the_chat(monkeypatch) -> None:
+    """Wheel over the prompt block belongs to the prompt even when there is
+    nothing to scroll: the frame must never see it, or the chat behind the
+    prompt scrolls while the reader is aiming at the prompt."""
+    frame = _FakeFrame(bottom_top=20, bottom_rows=8)
+    # Screen row 21 is block row 0: the single input row of a short prompt.
+    keys: list[object] = [
+        PasteEvent("short prompt"),
+        MouseEvent("wheel", 5, 21, wheel=1),
+        MouseEvent("wheel", 5, 21, wheel=-1),
+        "enter",
+    ]
+    assert _framed_read_line(monkeypatch, keys, frame) == "short prompt"
+    assert frame.consumed_mouse == []
+
+
+def test_framed_wheel_at_the_prompt_edge_never_scrolls_the_chat(monkeypatch) -> None:
+    """At the draft's edge the caret cannot move further; the wheel must be
+    swallowed by the prompt, not leaked to chat scrolling."""
+    text = " ".join(f"word{index}" for index in range(80))
+    frame = _FakeFrame(bottom_top=20, bottom_rows=8)
+    keys: list[object] = [
+        PasteEvent(text),
+        # Caret is at the very end: wheel-down has nowhere to go in the text.
+        MouseEvent("wheel", 5, 22, wheel=-1),
+        MouseEvent("wheel", 5, 22, wheel=-1),
+        "enter",
+    ]
+    assert _framed_read_line(monkeypatch, keys, frame) == text
+    assert frame.consumed_mouse == []
+
+
+def test_framed_wheel_claims_the_last_visible_row_when_scrolled(monkeypatch) -> None:
+    """Regression: with the window scrolled, block row 0 is the "… earlier
+    lines" hint and input rows start at row 1. The wheel claim compared
+    block rows against the visible count alone, so the last input row
+    leaked to the frame — prompt scrolling worked only sometimes,
+    depending on caret position. Wheel over every input row (including
+    the last) must move the caret and never reach the frame."""
+    text = " ".join(f"word{index}" for index in range(200))
+    frame = _FakeFrame(bottom_top=20, bottom_rows=10)
+    # Paste, then wheel-up twice so the window is scrolled (top > 0, hint
+    # row present), then wheel over the LAST visible input row
+    # (block row = 1 + visible - 1) and type a marker.
+    keys: list[object] = [
+        PasteEvent(text),
+        MouseEvent("wheel", 5, 21, wheel=1),
+        MouseEvent("wheel", 5, 21, wheel=1),
+        MouseEvent("wheel", 5, 21 + 6, wheel=-1),  # last visible row (lead=1)
+        "Z",
+        "enter",
+    ]
+    result = _framed_read_line(monkeypatch, keys, frame)
+    assert "Z" in result
+    assert frame.consumed_mouse == []
+
+
+def test_framed_pgup_pages_a_long_prompt_instead_of_the_chat(monkeypatch) -> None:
+    """PgUp must page the prompt when it wraps, even with a frame and a
+    history callback present (both used to swallow it first)."""
+    text = " ".join(f"word{index}" for index in range(200))
+    frame = _FakeFrame()
+    keys: list[object] = [PasteEvent(text), "pgup", "Z", "enter"]
+    result = _framed_read_line(
+        monkeypatch, keys, frame, history=lambda: []
+    )
+    assert "Z" in result
+    assert not result.endswith("Z")
+    assert "pgup" not in frame.consumed_keys
+
+
+def test_framed_pgup_still_scrolls_the_chat_for_a_short_prompt(monkeypatch) -> None:
+    frame = _FakeFrame()
+    keys: list[object] = [PasteEvent("short"), "pgup", "enter"]
+    assert _framed_read_line(monkeypatch, keys, frame) == "short"
+    assert frame.consumed_keys.count("pgup") == 1
+
+
+def test_wheel_over_the_prompt_scrolls_a_long_prompt(monkeypatch) -> None:
+    """Wheel-up over the prompt block moves the caret up a row instead of
+    handing the wheel to the terminal; typing then continues there."""
+    text = " ".join(f"word{index}" for index in range(80))
+
+    class Reader:
+        def __init__(self, keys) -> None:
+            self.keys = deque(keys)
+            self.released = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def read(self, _timeout=0.05):
+            return self.keys.popleft() if self.keys else "enter"
+
+        def release_mouse(self):
+            self.released = True
+            return True
+
+        def grab_mouse(self):
+            return True
+
+    # Type the long text first (via paste), then wheel up over the prompt,
+    # then type a marker: it must land one row up, not at the end.
+    keys: list[object] = [
+        PasteEvent(text),
+        MouseEvent("wheel", 5, 1, wheel=1, cursor_row=7),
+        "Z",
+        "enter",
+    ]
+    monkeypatch.setattr(chat_prompt, "KeyReader", lambda **_kw: Reader(keys))
+    monkeypatch.setattr(chat_prompt, "_interactive", lambda: True)
+    console = Console(file=StringIO(), force_terminal=True, width=80)
+
+    result = chat_prompt.read_line(console)
+    assert result.startswith(text[:10])
+    assert "Z" in result
+    # The marker was inserted one row above the end, so text follows it.
+    assert not result.endswith("Z")
+
+
+def test_esc_clears_the_whole_draft_in_one_press() -> None:
+    text = " ".join(f"word{index}" for index in range(80))
+    state = PromptState(text=text, caret=len(text))
+    cleared = reduce_prompt_key(state, "esc")
+    assert cleared.text == ""
+    assert cleared.caret == 0
+
+
+def test_esc_hides_the_palette_then_clears_on_the_second_press() -> None:
+    state = _type("/mod")
+    hidden = reduce_prompt_key(state, "esc")
+    assert hidden.text == "/mod"  # first Esc only dismisses the palette
+    assert hidden.dismissed
+    cleared = reduce_prompt_key(hidden, "esc")
+    assert cleared.text == ""
+    assert cleared.caret == 0
+
+
+def test_esc_clear_hint_shows_only_with_text_and_no_notice() -> None:
+    def render(state: PromptState) -> str:
+        return _render(chat_prompt.render_prompt(state, width=80))
+
+    assert "esc clear" not in render(PromptState())
+    assert "esc clear" in render(PromptState(text="draft", caret=5))
+    noticed = PromptState(text="draft", caret=5, notice="Copied 3 characters")
+    rendered = render(noticed)
+    assert "Copied 3 characters" in rendered
+    assert "esc clear" not in rendered
+
+
+def test_prompt_block_height_is_stable_under_scrolling() -> None:
+    """Regression: the earlier/later hint rows and the esc-clear row used to
+    appear/disappear with scroll position, resizing the bottom block and
+    shifting every row under a stationary mouse — wheel scrolling lost its
+    target mid-gesture. The block height must be identical at every caret
+    position."""
+    text = " ".join(f"word{index}" for index in range(200))
+
+    def height(state: PromptState) -> int:
+        rendered = _render(chat_prompt.render_prompt(state, width=80))
+        return len(rendered.splitlines())
+
+    heights = {
+        height(PromptState(text=text, caret=caret))
+        for caret in (0, len(text) // 3, len(text) // 2, len(text))
+    }
+    assert len(heights) == 1
+    # Empty vs short vs long drafts keep the same reserved rows too.
+    assert height(PromptState()) == height(PromptState(text="hi", caret=2))
 
 
 def test_read_line_stops_when_an_interrupt_asks_it_to(monkeypatch) -> None:

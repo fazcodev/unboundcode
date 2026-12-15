@@ -73,19 +73,24 @@ def _git(
         )
 
 
-def _commit(cwd: Path, message: str) -> subprocess.CompletedProcess[str]:
+def _identity_args(cwd: Path) -> list[str]:
     # Only synthesize an identity when the checkout has none; never override a
-    # user's configured git name or email.
+    # user's configured git name or email. Commits AND merges need a committer
+    # identity — on a clean runner with no git config, `merge --no-commit`
+    # still records the committer and fails without one.
     email = _git(cwd, "config", "user.email")
-    identity: list[str] = []
     if email.returncode != 0 or not email.stdout.strip():
-        identity = [
+        return [
             "-c",
             "user.name=UnboundCode",
             "-c",
             "user.email=unboundcode@localhost",
         ]
-    return _git(cwd, *identity, "commit", "-m", message)
+    return []
+
+
+def _commit(cwd: Path, message: str) -> subprocess.CompletedProcess[str]:
+    return _git(cwd, *_identity_args(cwd), "commit", "-m", message)
 
 
 def _path_matches(
@@ -195,6 +200,7 @@ class WorktreeWorkspaces:
             return MergeOutcome(True, head=head)
         merged = _git(
             integration,
+            *_identity_args(integration),
             "merge",
             "--no-ff",
             "--no-commit",

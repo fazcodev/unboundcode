@@ -1,0 +1,4 @@
+# Bundled model files are verified by SHA-256 (memstore/vectors.py) against
+# manifest.json. Git's autocrlf must never rewrite them on checkout, or the
+# hashes stop matching and the embedder disables itself on Windows.
+src/unboundcode/model_data/** -text

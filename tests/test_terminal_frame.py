@@ -14,6 +14,7 @@ from unboundcode.agent.terminal_frame import (
     ansi_to_text,
     bottom_button_span,
     captured_lines,
+    drag_scroll_step,
     ensure_frame,
     exit_button_visible,
     hits_bottom_button,
@@ -24,6 +25,34 @@ from unboundcode.agent.terminal_keys import MouseEvent
 
 def _frame(console: Console) -> TerminalFrame:
     return TerminalFrame(console, bottom=lambda: Text("PROMPT"))
+
+
+def test_wheel_over_the_bottom_block_never_scrolls_the_chat() -> None:
+    """Regression: frame.handle_mouse scrolled the chat for wheel events at
+    any row, so events routed here from the prompt/dock area (expanded
+    queue, hold mode, hint rows) moved the transcript behind the prompt.
+    Wheel over the bottom block must be swallowed; over the chat it scrolls."""
+    stream = io.StringIO()
+    console = Console(file=stream, width=40, height=10, force_terminal=True)
+    frame = _frame(console)
+    frame._stream = stream
+    frame._active = True
+    frame._lines = [Text(f"line {index:03d}") for index in range(60)]
+    frame._pinned = False
+    frame._top = 10
+    frame.repaint()
+    bottom_top = frame.bottom_top  # 0-based first bottom-block row
+    assert bottom_top > 0
+
+    # Wheel-up over the bottom block: consumed, chat does not move.
+    assert frame.handle_mouse(MouseEvent("wheel", 5, bottom_top + 1, wheel=1)) is True
+    assert frame.top == 10
+    # Wheel-down over the very last screen row: same.
+    assert frame.handle_mouse(MouseEvent("wheel", 5, 10, wheel=-1)) is True
+    assert frame.top == 10
+    # Wheel over the chat itself still scrolls.
+    assert frame.handle_mouse(MouseEvent("wheel", 5, 3, wheel=1)) is True
+    assert frame.top == 9
 
 
 def test_ansi_to_text_preserves_styles() -> None:
@@ -151,6 +180,85 @@ def test_frame_selection_highlights_cells_and_copies_them() -> None:
     assert not any(
         str(span.style) == "reverse" for span in frame._visible_rows[1]._spans
     )
+
+
+def test_drag_scroll_step_grows_past_the_edges() -> None:
+    # Chat body: screen rows 2..8 (7 rows).
+    assert drag_scroll_step(5, chat_top_row=2, chat_bottom_row=8, rows=7) == 0
+    assert drag_scroll_step(2, chat_top_row=2, chat_bottom_row=8, rows=7) == 0
+    assert drag_scroll_step(8, chat_top_row=2, chat_bottom_row=8, rows=7) == 0
+    assert drag_scroll_step(1, chat_top_row=2, chat_bottom_row=8, rows=7) == -1
+    assert drag_scroll_step(9, chat_top_row=2, chat_bottom_row=8, rows=7) == 1
+    # Far past the edge the step grows, capped at a page.
+    assert drag_scroll_step(20, chat_top_row=2, chat_bottom_row=8, rows=7) == 6
+    assert drag_scroll_step(0, chat_top_row=2, chat_bottom_row=8, rows=0) == 0
+
+
+def _long_frame(lines: int = 60) -> tuple[TerminalFrame, io.StringIO]:
+    stream = io.StringIO()
+    console = Console(file=stream, width=40, height=10, force_terminal=True)
+    frame = _frame(console)
+    frame._stream = stream
+    frame._active = True
+    frame._lines = [Text(f"line {index:03d}") for index in range(lines)]
+    frame._pinned = False
+    frame._top = 0
+    frame.repaint()
+    return frame, stream
+
+
+def test_drag_past_the_bottom_edge_scrolls_the_chat() -> None:
+    """Holding the drag below the chat scrolls down; the selection's
+    current point follows the viewport so the highlight keeps growing."""
+    frame, _stream = _long_frame()
+    rows = frame._chat_rows_locked()
+    assert frame.top == 0
+
+    # Drag from the first chat row down past the bottom edge (row rows+1).
+    frame.set_selection((1, 2), (5, rows + 3))
+    assert frame.top > 0
+    anchor, current = frame._selection or ((0, 0), (0, 0))
+    # Content coordinates: anchor is line 0; the endpoint extended into
+    # the newly revealed lines as the viewport scrolled.
+    assert anchor == (1, 0)
+    assert current[1] >= frame.top
+    frame.clear_selection()
+    assert frame._drag_scroll_timer is None
+
+
+def test_drag_past_the_top_edge_scrolls_the_chat_up() -> None:
+    frame, _stream = _long_frame()
+    frame._top = 30
+    frame.repaint()
+    rows = frame._chat_rows_locked()
+
+    frame.set_selection((1, rows + 1), (5, 1))
+    assert frame.top < 30
+    anchor, _current = frame._selection or ((0, 0), (0, 0))
+    # Anchor converted against the pre-scroll viewport: content line 30+rows-1.
+    assert anchor == (1, 30 + rows - 1)
+    frame.clear_selection()
+
+
+def test_held_drag_keeps_scrolling_without_new_motion() -> None:
+    """The timer re-applies the step while the pointer is held at the edge,
+    so the selection extends even when no further drag events arrive."""
+    import time
+
+    frame, _stream = _long_frame()
+    rows = frame._chat_rows_locked()
+    frame.set_selection((1, 2), (5, rows + 2))
+    first_top = frame.top
+    assert first_top > 0
+
+    deadline = time.monotonic() + 2.0
+    while frame.top == first_top and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert frame.top > first_top
+    frame.clear_selection()
+    stopped_top = frame.top
+    time.sleep(0.15)
+    assert frame.top == stopped_top
 
 
 def test_start_paints_and_does_not_deadlock(monkeypatch) -> None:

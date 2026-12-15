@@ -279,35 +279,31 @@ class _HandshakeAdapter:
 
 def test_r1_handshake_scans_past_non_attach_messages(home: Path) -> None:
     """R1: a non-attach message must not livelock the handshake — the
-    /attach later in the same batch is still found, and the skipped id is
-    remembered without advancing the persisted watermark past it."""
+    /attach later in the same batch is still found, consuming only up to
+    and including it, without advancing the persisted watermark."""
     adapter = _HandshakeAdapter(
         [[_tg_update(10, "hello"), _tg_update(11, "/attach CODE1234")]]
     )
-    skipped: set[int] = set()
 
     async def scenario() -> tuple[IncomingMessage | None, int]:
-        return await _next_message(adapter, 0, skipped)
+        return await _next_message(adapter, 0)
 
     message, offset = asyncio.run(scenario())
     assert message is not None and message.text == "/attach CODE1234"
     assert offset == 12
-    assert skipped == {10}
     # The watermark was NOT advanced past the skipped message.
     assert load_poll_watermark(Platform.TELEGRAM) == 0
 
 
 def test_r1_no_attach_batch_advances_in_memory_only(home: Path) -> None:
     adapter = _HandshakeAdapter([[_tg_update(5, "hi"), _tg_update(6, "yo")]])
-    skipped: set[int] = set()
 
     async def scenario() -> tuple[IncomingMessage | None, int]:
-        return await _next_message(adapter, 0, skipped)
+        return await _next_message(adapter, 0)
 
     message, offset = asyncio.run(scenario())
     assert message is None
     assert offset == 7  # in-memory advance, no livelock
-    assert skipped == {5, 6}
     assert load_poll_watermark(Platform.TELEGRAM) == 0
 
 

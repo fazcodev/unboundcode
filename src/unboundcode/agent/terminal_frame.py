@@ -66,6 +66,11 @@ REPAINT_SECONDS = 0.03
 # frozen. Rich's dots spinner frames: one cell wide and common in terminals.
 NOTICE_SPIN_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 NOTICE_SPIN_SECONDS = 0.12
+# Drag-select auto-scroll: while the pointer is held past a chat edge the
+# viewport keeps scrolling on this cadence, so a selection can be extended
+# past what fits on screen without new motion reports arriving.
+DRAG_SCROLL_SECONDS = 0.05
+DRAG_SCROLL_EDGE_ROWS = 2
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-]")
 
@@ -339,6 +344,30 @@ def with_bottom_button(row: Text, width: int) -> Text:
     return painted
 
 
+def drag_scroll_step(
+    y: int, *, chat_top_row: int, chat_bottom_row: int, rows: int
+) -> int:
+    """Lines to scroll for a drag point at screen row ``y`` (1-based).
+
+    Positive scrolls the chat down (toward newer lines), negative up.
+    Inside the chat area the step is 0; past either edge it grows with the
+    distance past the edge, capped at a page, so holding the pointer far
+    beyond the frame moves faster. ``chat_top_row``/``chat_bottom_row`` are
+    the 1-based screen rows bounding the chat body.
+    """
+
+    if rows <= 0:
+        return 0
+    if y < chat_top_row:
+        overshoot = chat_top_row - y
+    elif y > chat_bottom_row:
+        overshoot = y - chat_bottom_row
+    else:
+        return 0
+    magnitude = min(max(1, overshoot), max(1, rows - 1))
+    return magnitude if y > chat_bottom_row else -magnitude
+
+
 def scroll_target(
     key: str, top: int, *, total: int, rows: int
 ) -> int:
@@ -479,9 +508,17 @@ class TerminalFrame:
         self.exit_requested = False
         self._last_paint = 0.0
         self._trailing: threading.Timer | None = None
-        # Drag selection in screen cells, drawn into the frame rows itself so
-        # it survives a repaint (the console-attribute overlay did not).
+        # Drag selection in content coordinates ((column, line index) into
+        # _lines), drawn into the frame rows itself so it survives a repaint
+        # (the console-attribute overlay did not) and can extend past the
+        # viewport while edge auto-scroll moves the view under the pointer.
         self._selection: tuple[tuple[int, int], tuple[int, int]] | None = None
+        # Edge auto-scroll while a drag is held past the chat: the timer
+        # re-applies the step from the last physical pointer row so scrolling
+        # continues without motion reports.
+        self._drag_scroll_timer: threading.Timer | None = None
+        self._drag_scroll_stop: threading.Event | None = None
+        self._drag_pointer_y: int | None = None
         self._visible_rows: list[Text] = []
         # Inline thinking segments: id -> [start, end, expanded]. Ranges
         # index into _lines and are adjusted on every mutation (append,
@@ -594,6 +631,7 @@ class TerminalFrame:
     def close(self) -> None:
         """Restore the terminal: capture off, cursor back, alt screen left."""
 
+        self._stop_drag_scroll()
         with self._lock:
             if self._closed:
                 return
@@ -950,40 +988,156 @@ class TerminalFrame:
             self._maybe_extend_locked(rows)
         self.repaint()
 
+    def _to_content_locked(
+        self, point: tuple[int, int]
+    ) -> tuple[int, int]:
+        """Screen cell (1-based) -> content cell ((column, line index))."""
+
+        x, y = point
+        # Screen row 1 is the header; chat row 0 (content index _top) is
+        # screen row 2. Points past the edges clamp to the nearest line.
+        row = self._top + (y - 2)
+        row = max(0, min(row, max(0, len(self._lines) - 1)))
+        return (max(1, x), row)
+
     def set_selection(
         self, anchor: tuple[int, int], current: tuple[int, int]
     ) -> None:
-        """Show a reverse-video selection over the frame's screen cells."""
+        """Show a reverse-video selection; points are 1-based screen cells.
+
+        The selection is stored in content coordinates, so it survives the
+        viewport moving. When ``current`` sits past the top or bottom chat
+        row, the viewport auto-scrolls toward the pointer (and keeps
+        scrolling on a timer while it is held there), extending the
+        selection past what fits on screen.
+        """
 
         with self._lock:
-            self._selection = (anchor, current)
+            self._drag_pointer_y = current[1]
+            if self._selection is None:
+                anchor_content = self._to_content_locked(anchor)
+            else:
+                # The anchor was converted when the drag began; converting
+                # it again against a scrolled viewport would move it.
+                anchor_content = self._selection[0]
+            self._selection = (anchor_content, self._to_content_locked(current))
+            step = self._drag_step_locked(current[1])
         self.repaint()
+        if step:
+            self._scroll_drag(step)
+            self._start_drag_scroll()
+        else:
+            self._stop_drag_scroll()
 
     def clear_selection(self) -> None:
         """Remove the drag selection, if one is showing."""
 
+        self._stop_drag_scroll()
         with self._lock:
+            self._drag_pointer_y = None
             if self._selection is None:
                 return
             self._selection = None
         self.repaint()
 
+    def _drag_step_locked(self, y: int) -> int:
+        """Scroll step for a physical pointer at screen row ``y`` (lock held)."""
+
+        rows = self._chat_rows_locked()
+        # Screen row 1 is the header; the chat body is rows 2..rows+1.
+        return drag_scroll_step(
+            y, chat_top_row=2, chat_bottom_row=rows + 1, rows=rows
+        )
+
+    def _scroll_drag(self, step: int) -> None:
+        """Scroll by ``step``, extending the selection endpoint with it.
+
+        ``step`` follows :func:`drag_scroll_step`: positive scrolls toward
+        newer lines (the top index grows), negative toward older ones. The
+        endpoint's content row moves by the same amount the viewport moved,
+        clamped to the buffer, so holding the pointer past an edge keeps
+        growing the selection into the newly revealed lines.
+        """
+
+        with self._lock:
+            if self._selection is None:
+                return
+            rows = self._chat_rows_locked()
+            new_top = clamp_top(self._top + step, len(self._lines), rows + 1)
+            moved = new_top - self._top
+            if moved == 0:
+                return
+            self._top = new_top
+            self._pinned = new_top >= max_top(len(self._lines), rows + 1)
+            self._maybe_extend_locked(rows)
+            anchor, current = self._selection
+            end = max(0, min(current[1] + moved, max(0, len(self._lines) - 1)))
+            self._selection = (anchor, (current[0], end))
+        self.repaint()
+
+    def _start_drag_scroll(self) -> None:
+        """Keep scrolling while the pointer stays past a chat edge."""
+
+        self._stop_drag_scroll()
+        stop = threading.Event()
+        with self._lock:
+            self._drag_scroll_stop = stop
+
+        def run() -> None:
+            while not stop.wait(DRAG_SCROLL_SECONDS):
+                with self._lock:
+                    if self._selection is None or self._drag_pointer_y is None:
+                        return
+                    step = self._drag_step_locked(self._drag_pointer_y)
+                if not step:
+                    return
+                self._scroll_drag(step)
+
+        timer = threading.Timer(DRAG_SCROLL_SECONDS, run)
+        timer.daemon = True
+        with self._lock:
+            self._drag_scroll_timer = timer
+        timer.start()
+
+    def _stop_drag_scroll(self) -> None:
+        """Stop the edge auto-scroll timer, if one is running."""
+
+        with self._lock:
+            timer, self._drag_scroll_timer = self._drag_scroll_timer, None
+            stop, self._drag_scroll_stop = self._drag_scroll_stop, None
+        if stop is not None:
+            stop.set()
+        if timer is not None:
+            timer.cancel()
+
     def selection_text(
         self, anchor: tuple[int, int], current: tuple[int, int]
     ) -> str:
-        """Text under a drag, read from the exact rows last painted."""
+        """Text under a drag; points are 1-based screen cells.
+
+        Reads from the capture buffer in content coordinates, so a drag
+        that auto-scrolled past the viewport still copies every line it
+        crossed, not just the ones on screen at release.
+        """
 
         with self._lock:
-            rows = list(self._visible_rows)
-        if not rows:
+            start = self._to_content_locked(anchor)
+            end = self._to_content_locked(current)
+            if self._selection is not None:
+                # The stored selection already tracks the scrolled endpoint;
+                # the release point's screen row converts against today's
+                # viewport, which the timer may have moved since.
+                end = self._selection[1]
+            lines = list(self._lines)
+        if not lines:
             return ""
 
-        def read_row(row: int, start: int, end: int | None) -> str:
-            if row < 1 or row > len(rows):
+        def read_row(row: int, col_start: int, col_end: int | None) -> str:
+            if row < 0 or row >= len(lines):
                 return ""
-            return _row_cells(rows[row - 1], start, end)
+            return _row_cells(lines[row], col_start, col_end)
 
-        return selection_text(anchor, current, read_row)
+        return selection_text(start, end, lambda r, s, e: read_row(r, s, e))
 
     def scroll_to(self, key: str) -> None:
         """Apply a navigation key (pgup/pgdn/home/end/up/down)."""
@@ -1011,6 +1165,10 @@ class TerminalFrame:
             self._lines[0:0] = transcript.rows[:added]
             self._seeded_rows += added
             self._top += added
+            if self._selection is not None:
+                # Older rows were prepended: every content index moved.
+                (ax, ay), (cx, cy) = self._selection
+                self._selection = ((ax, ay + added), (cx, cy + added))
 
     def handle_mouse(self, event: MouseEvent) -> bool:
         """Route one mouse event. Returns True when the press was consumed."""
@@ -1021,7 +1179,16 @@ class TerminalFrame:
             rows = self._chat_rows_locked()
             top = self._top
             total = len(self._lines)
+            bottom_top = self._bottom_top
         if event.action == "wheel":
+            # Wheel over the bottom block (the prompt/dock area) never
+            # scrolls the chat, whoever routed the event here: the prompt
+            # owners claim it first, and anything that still arrives here
+            # over those rows is swallowed rather than leaked to the
+            # transcript behind the prompt. Screen rows are 1-based; the
+            # bottom block starts at 0-based row ``bottom_top``.
+            if event.y - 1 >= bottom_top:
+                return True
             self.scroll_by(event.wheel)
             return True
         if event.action != "press" or event.button != 0:
@@ -1256,7 +1423,7 @@ class TerminalFrame:
                 wanted.append(Text(""))
             wanted = wanted[:real_height]
             if self._selection is not None:
-                wanted = _paint_selection(wanted, self._selection)
+                wanted = _paint_selection(wanted, self._selection, top)
             self._visible_rows = [row.copy() for row in wanted]
         with self._paint_lock:
             self._paint(wanted, real_width, real_height)
@@ -1448,16 +1615,24 @@ def _reverse_cells(row: Text, start: int, end: int) -> Text:
 
 
 def _paint_selection(
-    rows: list[Text], selection: tuple[tuple[int, int], tuple[int, int]]
+    rows: list[Text],
+    selection: tuple[tuple[int, int], tuple[int, int]],
+    top: int,
 ) -> list[Text]:
-    """Apply a screen-cell selection to the frame's painted rows."""
+    """Apply a content-coordinate selection to the frame's painted rows.
+
+    ``selection`` points are (column, line index); ``top`` is the content
+    index of the first chat row. Screen row 1 is the header, so content row
+    ``top + i`` sits at screen index ``i + 2`` (1-based) in ``rows``.
+    """
 
     (x1, y1), (x2, y2) = normalize(*selection)
     painted: list[Text] = []
     for index, row in enumerate(rows, start=1):
-        if y1 <= index <= y2:
-            left = x1 if index == y1 else 1
-            right = x2 if index == y2 else 10**9
+        content_row = top + (index - 2)
+        if index >= 2 and y1 <= content_row <= y2:
+            left = x1 if content_row == y1 else 1
+            right = x2 if content_row == y2 else 10**9
             row = _reverse_cells(row, left, right)
         painted.append(row)
     return painted
@@ -1554,6 +1729,8 @@ def suspended_frame() -> Iterator[TerminalFrame | None]:
 
 
 __all__ = [
+    "DRAG_SCROLL_EDGE_ROWS",
+    "DRAG_SCROLL_SECONDS",
     "EXIT_LABEL",
     "EXIT_WIDTH",
     "CaptureOutput",
@@ -1563,6 +1740,7 @@ __all__ = [
     "captured_lines",
     "chat_height",
     "close_frame",
+    "drag_scroll_step",
     "ensure_frame",
     "exit_button_visible",
     "get_frame",

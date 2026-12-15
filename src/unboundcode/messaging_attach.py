@@ -1419,18 +1419,19 @@ def make_attach_code(
 
 
 async def _next_message(
-    adapter: Any, offset: int, skipped: set[int] | None = None
+    adapter: Any, offset: int
 ) -> tuple[IncomingMessage | None, int]:
     """Read one platform message for the attach handshake.
 
-    Audit finding 12: non-attach messages must not be consumed. R1: stopping
-    *before* the first non-attach message livelocks — the same batch is
-    re-fetched forever and a later ``/attach`` in it is never seen. Instead
-    scan the whole batch for ``/attach`` without consuming anything before
-    it; if none is found, advance past the batch *in memory only* and record
-    the skipped ids in ``skipped`` so the next poller still receives them
-    (the persisted watermark covers the restart case: it is never advanced
-    past a skipped id here).
+    Audit finding 12: non-attach messages must not be consumed (the next
+    poller must still receive them). R1: stopping *before* the first
+    non-attach message livelocks — the same batch is re-fetched forever
+    and a later ``/attach`` in it is never seen. Instead scan the whole
+    batch for ``/attach`` without consuming anything before it; if none
+    is found, advance past the batch *in memory only* (the persisted
+    watermark is never saved past skipped ids here, so a restart or a
+    later poller still receives them). When an attach is found, only up
+    to and including it is consumed.
     """
 
     if hasattr(adapter, "get_updates"):
@@ -1446,14 +1447,10 @@ async def _next_message(
                 # Callback queries and other non-message updates: the host
                 # poller handles callbacks itself (finding 15). Skip over
                 # them in memory; they are not attach messages.
-                if skipped is not None:
-                    skipped.add(update_id)
                 continue
             if (message.text or "").strip().startswith("/attach "):
                 # Consume only up to and including the attach message.
                 return message, update_id + 1
-            if skipped is not None:
-                skipped.add(update_id)
         # No attach in this batch: advance in memory only. The watermark is
         # deliberately NOT saved — the next poller must still receive these.
         return None, batch_end
@@ -1523,15 +1520,16 @@ async def await_attachment(
         raise RuntimeError(reason)
     host: AttachmentHost | None = None
     try:
-        # R1/R2: resume from the persisted watermark instead of 0, and track
-        # ids skipped during the handshake so the host does not re-deliver
-        # them to itself. The watermark is only advanced past the attach
-        # message itself (in _next_message / below), never past skipped ids.
+        # R1/R2: resume from the persisted watermark instead of 0. The
+        # watermark is only advanced past the attach message itself (in
+        # _next_message / below), never past skipped ids. The host starts
+        # past the attach (offset below), so skipped pre-attach messages
+        # are never replayed into the session; route()'s timestamp guard
+        # is the second line of defence.
         offset = load_poll_watermark(platform)
-        skipped: set[int] = set()
         deadline = time.time() + max(30, int(ttl))
         while time.time() < deadline:
-            message, offset = await _next_message(adapter, offset, skipped)
+            message, offset = await _next_message(adapter, offset)
             if message is None:
                 continue
             text = (message.text or "").strip()
@@ -1565,7 +1563,6 @@ async def await_attachment(
                 messenger=messenger,
                 offset=offset,
             )
-            candidate._skipped_ids = skipped
             # Assign only after start succeeds: the outer finally releases the
             # lock when no host owns it.
             await candidate.start(lock_held=True)

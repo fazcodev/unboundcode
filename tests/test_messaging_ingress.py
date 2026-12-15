@@ -304,7 +304,9 @@ def test_auto_registration_is_off_by_default(tmp_path: Path, monkeypatch) -> Non
     )
     messenger = Messenger(config_path=tmp_path / "messaging.json")
     assert messenger._auto_register is False
-    assert messenger.auto_register(Platform.TELEGRAM, "stranger") is False
+    # The dead auto_register() helper is gone (audit finding 14): pairing is
+    # the only way in, and an unpaired chat stays unregistered.
+    assert not hasattr(messenger, "auto_register")
     assert messenger.is_registered(Platform.TELEGRAM, "stranger") is False
 
 

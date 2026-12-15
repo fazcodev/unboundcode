@@ -168,6 +168,8 @@ def process_start_time(pid: int) -> float | None:
         return None
     if _WINDOWS:
         return _windows_process_start_time(pid)
+    if sys.platform == "darwin":
+        return _darwin_process_start_time(pid)
     try:
         stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     except OSError:
@@ -191,6 +193,37 @@ def process_start_time(pid: int) -> float | None:
         return boot_time + ticks / hertz
     except (ValueError, IndexError, OSError, AttributeError):
         return None
+
+
+def _darwin_process_start_time(pid: int) -> float | None:
+    """Process start time on macOS via `ps` (no /proc there).
+
+    `ps -o lstart=` prints e.g. "Mon Dec 15 04:00:00 2026" in local time.
+    Returns epoch seconds, or None when unavailable — callers treat None
+    as "no start-time identity", never as proof of death.
+    """
+    import subprocess
+    from datetime import datetime
+
+    try:
+        completed = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = (completed.stdout or "").strip()
+    if completed.returncode != 0 or not text:
+        return None
+    for fmt in ("%a %b %d %H:%M:%S %Y", "%a %b %e %H:%M:%S %Y"):
+        try:
+            return datetime.strptime(text, fmt).timestamp()
+        except ValueError:
+            continue
+    return None
 
 
 if _WINDOWS:  # pragma: no cover - exercised on Windows
