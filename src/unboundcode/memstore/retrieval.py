@@ -301,17 +301,47 @@ def _boost(fact: Fact, session_files: Iterable[str]) -> tuple[float, bool, bool]
     return boost, stale, file_match
 
 
+def _query_terms(text: str) -> set[str]:
+    """Distinct searchable terms of a query (same rules as build_query)."""
+
+    terms: set[str] = set()
+    for match in _TERM.finditer(text or ""):
+        term = match.group(0).lower()
+        if len(term) < 2 or term in STOPWORDS:
+            continue
+        terms.add(term)
+    return terms
+
+
+def _fact_terms(fact: Fact) -> set[str]:
+    """Searchable terms a fact carries: subject, predicate, content, tags."""
+
+    text = " ".join(
+        part
+        for part in (fact.subject, fact.predicate or "", fact.content, " ".join(fact.tags))
+        if part
+    )
+    return _query_terms(text)
+
+
 def fuse_candidates(
     fts_candidates: Iterable[tuple[Fact, float]],
     vector_candidates: Iterable[tuple[Fact, float]] = (),
     *,
     session_files: Iterable[str] = (),
     limit: int = 20,
+    query: str = "",
 ) -> list[SearchHit]:
     """Reciprocal-rank fusion of the FTS and vector lists.
 
     RRF contributes 1/(60 + rank) per list. The plan's boosts are
     multiplicative because the fused score is only about 0.016-0.033.
+
+    ``query`` (optional) records deterministic relevance evidence on each
+    hit — how many distinct query terms the fact carries, and whether its
+    subject holds at least two of them — for the no-reranker relevance
+    floor in rerank.apply_relevance_floor. Empty query leaves the evidence
+    at its weak defaults.
     """
 
     merged: dict[int, dict[str, object]] = {}
@@ -331,6 +361,7 @@ def fuse_candidates(
     if not merged:
         return []
 
+    query_terms = _query_terms(query)
     hits: list[SearchHit] = []
     for entry in merged.values():
         fact = entry["fact"]
@@ -340,6 +371,11 @@ def fuse_candidates(
         matched = entry["matched"]
         sources = matched if isinstance(matched, set) else set()
         matched_by = "hybrid" if len(sources) > 1 else next(iter(sources), "fts")
+        matched_terms = 0
+        subject_match = False
+        if query_terms:
+            matched_terms = len(query_terms & _fact_terms(fact))
+            subject_match = len(query_terms & _query_terms(fact.subject)) >= 2
         hits.append(
             SearchHit(
                 fact=fact,
@@ -348,6 +384,8 @@ def fuse_candidates(
                 matched_by=matched_by,
                 stale=stale,
                 file_match=file_match,
+                matched_terms=matched_terms,
+                subject_match=subject_match,
             )
         )
     hits.sort(key=lambda hit: hit.score, reverse=True)
@@ -404,4 +442,5 @@ def recall(
         vectors,
         session_files=session_files,
         limit=limit,
+        query=query,
     )

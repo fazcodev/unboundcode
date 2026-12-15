@@ -17,7 +17,10 @@ from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.text import Text
 
-from unboundcode.sessions.manager import AUTO_APPROVE_STATE
+from unboundcode.sessions.manager import (
+    AUTO_APPROVE_STATE,
+    WORKSPACE_ISOLATED_STATE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -322,9 +325,19 @@ def switch_session(agent: Any, key: str) -> str | None:
     reset = getattr(agent, "reset", None)
     if callable(reset):
         reset()
+    # The workspace switch belongs to the session. Leave any active
+    # workspace without discarding it, then mark whether the target
+    # session must re-enter its own workspace.
+    executor = getattr(agent, "tool_executor", None)
+    detach = getattr(executor, "detach_isolated_workspace", None)
+    if callable(detach):
+        detach()
     agent.conv_session = session
     agent.session_key = session.key
     agent.conversation_id = session.key.session_id
+    agent._workspace_restore_pending = bool(
+        session.metadata.get(WORKSPACE_ISOLATED_STATE)
+    )
     context = getattr(agent, "approval_context", None)
     if context is not None:
         # The switch belongs to the session, so a resumed session gets back

@@ -397,10 +397,35 @@ def _iter_files(
 
 
 def iter_project_paths(root: Path) -> Iterator[tuple[str, bool]]:
-    """Relative paths and directory flags for ``@`` completion."""
+    """Relative paths and directory flags for ``@`` completion.
 
-    for _path, relative, is_dir in _walk_project(Path(root)):
-        yield relative, is_dir
+    The palette lists the real workspace tree, so it is independent of git:
+    untracked, ignored, and hidden files all appear. Only ``.git`` metadata is
+    skipped. A fast ``os.scandir`` walk keeps the full index cheap.
+    """
+
+    root_path = Path(root)
+    stack: list[tuple[str, str]] = [("", os.fspath(root_path))]
+    while stack:
+        relative_dir, absolute_dir = stack.pop()
+        try:
+            with os.scandir(absolute_dir) as scan:
+                entries = list(scan)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name == ".git":
+                continue
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                is_dir = False
+            relative = (
+                f"{relative_dir}/{entry.name}" if relative_dir else entry.name
+            )
+            yield relative, is_dir
+            if is_dir:
+                stack.append((relative, entry.path))
 
 
 # ── Operations ──────────────────────────────────────────────────────────────

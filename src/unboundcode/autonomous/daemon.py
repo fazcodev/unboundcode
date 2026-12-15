@@ -1003,11 +1003,22 @@ class AgentDaemon:
                     get_messenger,
                 )
                 messenger = get_messenger()
+                # Finding 5: drop attachment records whose host process is
+                # gone, so a dead terminal cannot brick its chat forever.
+                # (Messenger.__init__ already installs the default chat
+                # handler — finding 2 — so no set_handler is needed here.)
+                try:
+                    from unboundcode.messaging_attach import AttachmentStore
+
+                    pruned = AttachmentStore().prune_stale()
+                    if pruned:
+                        console.print(
+                            f"[dim]Pruned {pruned} stale attachment(s).[/dim]"
+                        )
+                except Exception:
+                    pass
                 tg_adapter = messenger.adapters.get(Platform.TELEGRAM)
                 if tg_adapter and isinstance(tg_adapter, TelegramAdapter) and tg_adapter.is_configured():
-                    # Wire up LLM chat handler for free-form messages
-                    chat_handler = create_chat_handler()
-                    messenger.set_handler(chat_handler)
                     if messenger.get_transport(Platform.TELEGRAM) == "webhook":
                         # Telegram forbids getUpdates while a webhook is set.
                         console.print(

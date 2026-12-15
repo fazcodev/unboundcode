@@ -479,6 +479,22 @@ class ToolExecutor:
             raise RuntimeError("No isolated workspace is active in this session.")
         return self._workspace_manager().decide_all_resolutions(workspace, decision)
 
+    async def discard_all_workspace_changes(self) -> list[str]:
+        """Discard every change in the isolated workspace, staying isolated.
+
+        Resets the hidden repo to its base snapshot: committed turn work,
+        uncommitted edits, and untracked files all go. Unlike abort, the
+        workspace (and this session's isolation) survives; unlike
+        reject-all, nothing is left to resolve. Main is never touched.
+        """
+        workspace = self.workspace
+        if workspace is None:
+            raise RuntimeError("No isolated workspace is active in this session.")
+        manager = self._workspace_manager()
+        discarded = await asyncio.to_thread(manager.discard_all_changes, workspace)
+        self._merge_approved = False
+        return discarded
+
     async def commit_workspace_turn(self, label: str = "turn") -> bool:
         """Auto-commit isolated workspace changes at turn end (plan §6.3).
 
@@ -549,6 +565,21 @@ class ToolExecutor:
             if not keep:
                 await asyncio.to_thread(manager.discard, workspace)
         return result
+
+    def detach_isolated_workspace(self) -> None:
+        """Leave the isolated workspace without discarding it.
+
+        Used when the chat switches sessions: the workspace stays on disk
+        for its own session to resume, while this executor returns to the
+        shared main checkout.
+        """
+        workspace = self.workspace
+        if workspace is None:
+            return
+        main_path = workspace.main_path
+        self._workspace = None
+        self._merge_approved = False
+        self.switch_workspace(main_path, mode="shared")
 
     async def abort_workspace(self) -> None:
         """Discard the isolated workspace and return to the shared tree."""

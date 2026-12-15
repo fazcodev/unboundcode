@@ -568,14 +568,17 @@ def render_prompt(
             index = start + offset
             selected = index == state.selected
             style = "reverse" if selected else ""
-            label = Text(spec.name, style=style, no_wrap=True)
+            label = Text(no_wrap=True)
+            label.append(spec.name, style=style)
             if spec.takes_arg:
                 label.append("  ⋯", style=style or "cyan")
             if spec.state:
                 label.append("   ")
                 mark = "\u25cf" if spec.state == "ON" else "\u25cb"
-                badge = style or (
-                    "bold green" if spec.state == "ON" else "dim"
+                badge = (
+                    "bold green"
+                    if spec.state == "ON"
+                    else (style or "dim")
                 )
                 label.append(f"{mark} {spec.state}", style=badge)
             table.add_row(label, Text(spec.description, style=style))

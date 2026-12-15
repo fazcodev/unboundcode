@@ -64,13 +64,22 @@ def test_mention_at_requires_a_word_boundary() -> None:
     assert mention_at("read @src ap", 12) is None
 
 
-def test_index_lists_files_and_directories_and_honors_ignores() -> None:
+def test_index_lists_every_path_regardless_of_git_state(_workspace: Path) -> None:
+    git_dir = _workspace / ".git"
+    git_dir.mkdir()
+    (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
     paths = {entry.path for entry in filter_paths("")}
     assert {"src", "docs", "src/app.py", "src/util", "src/util/helper.py"} <= paths
     assert "README.md" in paths
-    assert "ignored.txt" not in paths
-    assert ".hidden.py" not in paths
-    assert not any(path.startswith("node_modules") for path in paths)
+    # Tracked, untracked, gitignored, and hidden files all appear.
+    assert "ignored.txt" in paths
+    assert ".hidden.py" in paths
+    assert ".gitignore" in paths
+    assert "node_modules/pkg/index.js" in paths
+    # Git metadata is the only thing the palette skips.
+    assert ".git" not in paths
+    assert not any(path.startswith(".git/") for path in paths)
 
 
 def test_mention_panel_uses_a_neutral_border() -> None:

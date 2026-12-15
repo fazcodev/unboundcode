@@ -54,6 +54,11 @@ from unboundcode.cli_memory import memory_app
 from unboundcode.cli_models import models_app
 from unboundcode.cli_worktree import worktree_app
 from unboundcode.config import get_settings, save_config
+from unboundcode.workspace_state import (
+    persist_workspace_isolated,
+    workspace_isolated_enabled,
+    worktree_command_state,
+)
 
 # Suppress noisy warnings from LiteLLM
 warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
@@ -674,20 +679,7 @@ def parse_compaction_command(text: str) -> tuple[str, str | None]:
 
 def _persist_workspace_state(agent: Any, isolated: bool) -> None:
     """Save the isolated switch on the session (restored on resume)."""
-    from unboundcode.sessions.manager import WORKSPACE_ISOLATED_STATE
-
-    store = getattr(agent, "session_store", None)
-    key = getattr(agent, "session_key", None)
-    if key is None:
-        session = getattr(agent, "conv_session", None)
-        key = getattr(session, "key", None)
-    append_state = getattr(store, "append_state", None)
-    if key is None or not callable(append_state):
-        return
-    try:
-        append_state(key, {WORKSPACE_ISOLATED_STATE: bool(isolated)})
-    except Exception:  # noqa: BLE001 - the live switch already changed
-        pass
+    persist_workspace_isolated(agent, isolated)
 
 
 def _worktree_notice(
@@ -763,9 +755,10 @@ async def _handle_worktree_command(
         console.print("[red]No tool executor on this session.[/red]")
         return
     parts = user_input.strip().split()
+    isolated = workspace_isolated_enabled(agent)
     # Bare /worktree toggles; explicit toggle word does the same.
     if len(parts) == 1 or (len(parts) > 1 and parts[1].lower() == "toggle"):
-        action = "off" if executor.workspace is not None else "on"
+        action = "off" if isolated else "on"
     else:
         action = parts[1].lower()
     # Optional trailing session id targets an orphan workspace left by a
@@ -774,6 +767,34 @@ async def _handle_worktree_command(
     session_id = str(getattr(agent, "conversation_id", "") or "session")
 
     try:
+        # A resumed session keeps its saved switch: re-enter the hidden
+        # workspace before status/off/merge/etc. act on it.
+        if action != "on" and getattr(agent, "_workspace_restore_pending", False):
+            restore = getattr(agent, "_restore_isolated_workspace", None)
+            if callable(restore):
+                await restore()
+            elif executor.workspace is None:
+                try:
+                    await executor.enter_isolated_workspace(session_id)
+                    agent._workspace_restore_pending = False
+                except Exception as error:  # noqa: BLE001
+                    agent._workspace_restore_pending = False
+                    _persist_workspace_state(agent, False)
+                    _worktree_notice(
+                        console,
+                        agent,
+                        f"[yellow]Could not restore isolated workspace "
+                        f"({error}); continuing in shared mode.[/yellow]",
+                    )
+            else:
+                agent._workspace_restore_pending = False
+            if executor.workspace is None and action in (
+                "off",
+                "merge",
+                "sync",
+                "resolve",
+            ):
+                return
         if action == "on":
             # Provisioning (clone + overlay + shared-tree transfer) can take
             # seconds on large repos. The progress notice keeps the terminal
@@ -787,6 +808,7 @@ async def _handle_worktree_command(
                 spin=True,
             )
             workspace = await executor.enter_isolated_workspace(session_id)
+            agent._workspace_restore_pending = False
             _persist_workspace_state(agent, True)
             _worktree_notice(
                 console,
@@ -818,6 +840,8 @@ async def _handle_worktree_command(
             else:
                 result = await executor.merge_back_workspace()
             _print_merge_result(console, result, agent)
+            if not target_id and executor.workspace is None:
+                _persist_workspace_state(agent, False)
         elif action == "sync":
             _worktree_notice(
                 console, agent, "[cyan]Syncing workspace with main…[/cyan]", spin=True
@@ -844,6 +868,25 @@ async def _handle_worktree_command(
                 )
             else:
                 _worktree_notice(console, agent, "[yellow]No conflicts to decide.[/yellow]")
+        elif action == "discard-all":
+            _worktree_notice(
+                console, agent, "[cyan]Discarding all workspace changes…[/cyan]", spin=True
+            )
+            discarded = await executor.discard_all_workspace_changes()
+            if discarded:
+                _worktree_notice(
+                    console,
+                    agent,
+                    f"[yellow]Discarded {len(discarded)} changed file(s); "
+                    "workspace reset to its base snapshot. Still isolated — "
+                    "main was not touched.[/yellow]",
+                )
+            else:
+                _worktree_notice(
+                    console,
+                    agent,
+                    "[yellow]Workspace already matched its base; nothing to discard.[/yellow]",
+                )
         elif action == "diff":
             if not target_id:
                 console.print("[yellow]Usage: /worktree diff <path>[/yellow]")
@@ -942,7 +985,7 @@ async def _handle_worktree_command(
         else:
             console.print(
                 "[yellow]Usage: /worktree on|off|status|sync|merge|resolve|"
-                "diff|approve-all|reject-all|abort[/yellow]"
+                "diff|approve-all|reject-all|discard-all|abort[/yellow]"
             )
     except Exception as error:  # noqa: BLE001 - surface, never crash the REPL
         console.print(f"[red]{error}[/red]")
@@ -1482,32 +1525,49 @@ def _run_chat(
     persist_session_choice(agent)
 
     # Launch-time workspace mode (plan §6.4): --worktree forces isolated,
-    # --no-worktree forces shared; neither flag defers to config. Applied
-    # before the first turn so the session starts in the right root.
-    _want_isolated = worktree
-    if _want_isolated is None:
+    # --no-worktree forces shared; otherwise a resumed session keeps the
+    # mode saved on it, and a new session uses the config default. Applied
+    # before the first prompt so the session starts in the right root.
+    from unboundcode.sessions.manager import WORKSPACE_ISOLATED_STATE
+
+    _resumed = getattr(agent, "conv_session", None)
+    _metadata = getattr(_resumed, "metadata", None) or {}
+    if worktree is not None:
+        _want_isolated = worktree
+    elif WORKSPACE_ISOLATED_STATE in _metadata:
+        _want_isolated = bool(_metadata.get(WORKSPACE_ISOLATED_STATE))
+    else:
         _want_isolated = (
             getattr(get_settings().workspace, "default_mode", "shared") == "isolated"
         )
-    if _want_isolated:
-        _executor = getattr(agent, "tool_executor", None)
-        if _executor is not None:
+    _executor = getattr(agent, "tool_executor", None)
+    if _executor is not None:
+        if _want_isolated:
             try:
                 asyncio.run(
                     _executor.enter_isolated_workspace(
                         str(getattr(agent, "conversation_id", "") or session_id or "session")
                     )
                 )
+                agent._workspace_restore_pending = False
+                if not _metadata.get(WORKSPACE_ISOLATED_STATE):
+                    _persist_workspace_state(agent, True)
                 if not headless:
                     console.print(
                         "[green]Isolated workspace active[/green] "
                         f"(internal branch; main: {_executor.workspace.main_path})"
                     )
             except Exception as error:  # noqa: BLE001 - fall back to shared
+                agent._workspace_restore_pending = False
+                _persist_workspace_state(agent, False)
                 console.print(
                     f"[yellow]Could not enter isolated workspace ({error}); "
                     "continuing in shared mode.[/yellow]"
                 )
+        else:
+            # The session's saved/forced shared mode wins over a stale
+            # pending restore.
+            agent._workspace_restore_pending = False
 
     # ``--session`` loads the stored transcript into the agent, but the turns
     # were never drawn: the terminal started empty. Show the same history
@@ -1763,11 +1823,7 @@ def _run_chat(
             badge = command_state(agent, name)
             if badge:
                 return badge
-            if name.casefold() == "/worktree":
-                executor = getattr(agent, "tool_executor", None)
-                if executor is not None:
-                    return "ON" if executor.workspace is not None else "OFF"
-            return ""
+            return worktree_command_state(agent, name)
 
         set_command_state_provider(_command_badge)
 
@@ -1955,6 +2011,20 @@ def _run_chat(
                 if handle_domains_command(user_input, agent, console):
                     continue
 
+            from unboundcode.cli_memory import is_memory_models_command
+
+            if is_memory_models_command(user_input):
+                # No suspended_frame here: pickers suspend the frame
+                # themselves, and keeping the frame active lets short
+                # feedback render as ephemeral notices above the prompt
+                # (like /worktree) instead of permanent transcript lines.
+                from unboundcode.cli_memory import handle_memory_models_command
+
+                await handle_memory_models_command(
+                    user_input, agent=agent, output=console
+                )
+                continue
+
             if user_input.lower() == "/sessions":
                 from unboundcode.sessions.browser import run_session_browser
                 from unboundcode.sessions.resume import (
@@ -2029,6 +2099,9 @@ def _run_chat(
                         console.print(
                             f"[green]Switched to session {switched}.[/green]"
                         )
+                    restore = getattr(agent, "_restore_isolated_workspace", None)
+                    if callable(restore):
+                        await restore()
                 else:
                     console.print(
                         f"[red]Could not open session {selected}; it may have "

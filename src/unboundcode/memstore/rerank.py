@@ -289,6 +289,60 @@ def _order_by_utility(
     return [hit for hit, _utility in strong + weak]
 
 
+def _is_strong_hit(hit: Any) -> bool:
+    """Whether a hit carries independent relevance evidence (floor keepers).
+
+    A hit is strong when any of these hold: it is pinned, its file was
+    touched this session, both FTS and vectors matched it, its subject
+    holds at least two query terms, or it carries at least two distinct
+    query terms overall. Everything else is weak: typically an FTS-only
+    hit that shares a single common word with the query.
+    """
+
+    fact = getattr(hit, "fact", None)
+    if fact is None:
+        return False
+    if bool(getattr(fact, "pinned", False)):
+        return True
+    if bool(getattr(hit, "file_match", False)):
+        return True
+    if str(getattr(hit, "matched_by", "")) == "hybrid":
+        return True
+    if bool(getattr(hit, "subject_match", False)):
+        return True
+    return int(getattr(hit, "matched_terms", 0) or 0) >= 2
+
+
+def apply_relevance_floor(
+    hits: list[Any],
+    *,
+    min_strong: int = 1,
+    enabled: bool = True,
+) -> list[Any]:
+    """Drop weak hits when no reranker scored them (deterministic fallback).
+
+    With no decision model and no ONNX reranker configured, the fused list
+    is rank-ordered but has no relevance cutoff: every turn injects the
+    full ``max_items`` even when most hits merely share one common word
+    with the prompt, spending input tokens on noise. This floor keeps only
+    strong hits (see _is_strong_hit), always preserving at least the top
+    ``min_strong`` hits so a genuinely thin query still surfaces its best
+    match. Order and ranks are preserved (ranks reassigned).
+    """
+
+    if not enabled or len(hits) <= max(1, int(min_strong)):
+        return hits
+    keep_at_least = max(1, int(min_strong))
+    kept: list[Any] = []
+    for index, hit in enumerate(hits):
+        if index < keep_at_least or _is_strong_hit(hit):
+            kept.append(hit)
+    if len(kept) == len(hits):
+        return hits
+    _assign_ranks(kept)
+    return kept
+
+
 def rerank_with_fallback(
     decision_reranker: DecisionReranker | None,
     onnx_reranker: Any | None,
@@ -298,12 +352,20 @@ def rerank_with_fallback(
     *,
     rerank_query: str | None = None,
 ) -> list[Any]:
-    """Decision reranker first, then ONNX, then the fused order (plan 6.0).
+    """Decision reranker first, then ONNX, then the relevance floor (plan 6.0).
 
     ``query`` is the full fused search text (current message plus history),
     which is what the existing ONNX reranker has always scored. The decision
     reranker gets ``rerank_query`` alone so an older topic cannot outweigh the
     current message in its utility score (plan 6.2).
+
+    When neither reranker actually scored the hits (both absent, or the
+    decision call failed/paused and no ONNX reranker is configured), the
+    deterministic relevance floor applies automatically: weak
+    single-signal hits are dropped so per-turn injection stops spending
+    tokens on noise. There is no toggle — configuring a decision model
+    with the rerank stage, or an ONNX reranker, disables the floor by
+    scoring the hits instead.
     """
 
     if decision_reranker is not None:
@@ -313,4 +375,6 @@ def rerank_with_fallback(
         if ordered is not None:
             _assign_ranks(ordered)
             return ordered
-    return rerank(onnx_reranker, query, hits)
+    if onnx_reranker is not None:
+        return rerank(onnx_reranker, query, hits)
+    return apply_relevance_floor(hits)

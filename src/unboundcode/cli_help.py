@@ -75,6 +75,10 @@ SESSION_COMMANDS: tuple[tuple[str, str], ...] = (
         "/forget <uid> [--hard]",
         "Archive a memory fact; --hard deletes it, --global allows shared",
     ),
+    (
+        "/memory-models",
+        "Global memory models & stages menu (decision, extraction, recall)",
+    ),
     ("exit / quit", "End the session"),
 )
 
@@ -597,6 +601,7 @@ COMMAND_DETAILS: dict[str, CommandDetails] = {
             "/worktree diff <path>",
             "/worktree approve-all",
             "/worktree reject-all",
+            "/worktree discard-all",
             "/worktree resolve",
             "/worktree abort",
         ),
@@ -643,7 +648,16 @@ COMMAND_DETAILS: dict[str, CommandDetails] = {
                 "approve-all | reject-all",
                 "Decide every currently conflicted file at once: "
                 "session version for approve-all, main version for "
-                "reject-all.",
+                "reject-all. Decisions only — run resolve to apply.",
+            ),
+            (
+                "discard-all",
+                "Discard every change in this workspace and reset it "
+                "to its base snapshot, staying isolated: committed "
+                "turn work, uncommitted edits, and new files all go, "
+                "immediately, with nothing left to resolve. Main is "
+                "never touched. (abort goes further: it deletes the "
+                "workspace and returns to shared mode.)",
             ),
             (
                 "resolve",
@@ -822,6 +836,55 @@ COMMAND_DETAILS: dict[str, CommandDetails] = {
         ),
         notes=("Can't change memory mid-turn.",),
         examples=("/forget fact_12", "/forget fact_12 --hard"),
+    ),
+    "/memory-models": CommandDetails(
+        summary=(
+            "Tweak the global memory models and stages from inside a "
+            "session: decision model/stages, extraction mode and light "
+            "model, embedder, and ONNX reranker. (The relevance floor "
+            "is automatic: on whenever no reranker is scoring.)"
+        ),
+        usage=(
+            "/memory-models",
+            "/memory-models status",
+            "/memory-models extraction off|local|hosted [provider/model]",
+            "/memory-models decision [test]",
+        ),
+        arguments=(
+            (
+                "(none) / menu",
+                "Open the navigable menu: status header, then pickers "
+                "for decision model & stages (the same menu as "
+                "`unboundcode memory decide`), extraction mode, and "
+                "recall models (embedder, ONNX reranker).",
+            ),
+            (
+                "status",
+                "Print the current global state without opening a menu.",
+            ),
+            (
+                "extraction off|local|hosted [model]",
+                "Set the global extraction mode; hosted asks for "
+                "confirmation and validates the light model, exactly "
+                "like `unboundcode memory extraction`.",
+            ),
+            (
+                "decision [test]",
+                "Open the decision-model menu, or run one test call "
+                "with `decision test`.",
+            ),
+        ),
+        notes=(
+            "Every change is global (~/.unboundcode/config.yaml), "
+            "shared by all projects and sessions — never session-only. "
+            "Embedder/reranker changes apply to new sessions.",
+            "Can't change memory models mid-turn.",
+        ),
+        examples=(
+            "/memory-models",
+            "/memory-models status",
+            "/memory-models extraction hosted openrouter:openai/gpt-4o-mini",
+        ),
     ),
     "exit": CommandDetails(
         summary="End the interactive session.",

@@ -197,6 +197,443 @@ async def handle_forget_command(
     return True
 
 
+def is_memory_models_command(text: str) -> bool:
+    """True when ``text`` is the in-session memory-models command."""
+    stripped = text.strip().lower()
+    return stripped == "/memory-models" or stripped.startswith("/memory-models ")
+
+
+def _memory_notice(console: Console, markup: str, *, spin: bool = False) -> None:
+    """Ephemeral feedback above the prompt, like ``/worktree`` notices.
+
+    Mirrors ``cli._worktree_notice`` exactly: when the terminal frame is
+    active the message renders as notice rows just above the prompt box
+    and clears on the next keypress (new command, new menu, Esc) instead
+    of becoming a permanent transcript line. Without a frame it prints
+    normally. EVERY short message from this command goes through here —
+    while framed, ``console.print`` is captured into the transcript and
+    stacks permanently, which is the bug this replaces.
+    """
+    from rich.text import Text
+
+    frame = None
+    try:
+        from unboundcode.agent.terminal_frame import get_frame
+
+        frame = get_frame()
+    except Exception:  # noqa: BLE001 - notice is best-effort
+        frame = None
+    if frame is not None and frame.active:
+        try:
+            rows = frame._render_rows(  # noqa: SLF001
+                Text.from_markup(markup), max(20, console.width - 1)
+            )
+            if spin:
+                frame.start_notice_spin(rows)
+            else:
+                frame.set_notice(rows)
+            return
+        except Exception:  # noqa: BLE001 - fall through to print
+            pass
+    console.print(markup)
+
+
+def _memory_status_notice(console: Console) -> None:
+    """Show the status block as ONE ephemeral notice (replaces, never stacks).
+
+    ``set_notice`` replaces the rows wholesale, so re-showing status on
+    every menu pass overwrites the previous block instead of appending
+    transcript lines. Without a frame it prints normally (once).
+    """
+    from rich.text import Text
+
+    lines = _memory_models_status_lines()
+    markup = "\n".join(f"  {line}" for line in lines)
+    frame = None
+    try:
+        from unboundcode.agent.terminal_frame import get_frame
+
+        frame = get_frame()
+    except Exception:  # noqa: BLE001 - notice is best-effort
+        frame = None
+    if frame is not None and frame.active:
+        try:
+            rows = frame._render_rows(  # noqa: SLF001
+                Text.from_markup(markup), max(20, console.width - 1)
+            )
+            frame.set_notice(rows)
+            return
+        except Exception:  # noqa: BLE001 - fall through to print
+            pass
+    for line in lines:
+        console.print(f"  {line}")
+
+
+def _memory_models_status_lines() -> list[str]:
+    """Current global memory stage/model state, one line per setting."""
+    from unboundcode.config import get_settings
+    from unboundcode.memstore import decision_settings, extraction
+
+    cfg = get_settings().memory
+    report = decision_settings.view()
+    ext = extraction.view()
+    rerank_active = "rerank" in report["stages"] or bool(
+        getattr(cfg, "reranker", "none") not in (None, "", "none")
+    )
+    floor_note = (
+        "inactive (reranker scoring)" if rerank_active else "active (fallback)"
+    )
+    return [
+        f"Decision model: {report['model'] or 'off'}"
+        f"  ·  stages: {', '.join(report['stages']) or 'none'}"
+        f"  ·  key: {'set' if report['key_set'] else 'missing'}",
+        f"Extraction: {ext['mode']}"
+        + (f" · {ext['model']}" if ext.get("model") else "")
+        + f"  ·  hosted available: {'yes' if ext['hosted_available'] else 'no'}",
+        f"Embedder: {getattr(cfg, 'embedder', '') or 'none'}"
+        f"  ·  ONNX reranker: {getattr(cfg, 'reranker', 'none') or 'none'}",
+        f"Relevance floor: {floor_note} (automatic, no toggle)",
+        "Applies to: all projects (global config, not this session only).",
+    ]
+
+
+def _write_memory_setting(key: str, value: Any) -> None:
+    """Write one global ``memory.<key>`` value and update live settings."""
+    from unboundcode.config import get_settings
+    from unboundcode.memstore import extraction
+
+    data = extraction.read_config()
+    memory = data.setdefault("memory", {})
+    if not isinstance(memory, dict):
+        memory = {}
+        data["memory"] = memory
+    memory[key] = value
+    extraction.write_config(data)
+    try:
+        setattr(get_settings().memory, key, value)
+    except Exception:  # noqa: BLE001 - the file is already written
+        pass
+
+
+def _clear_memory_notice() -> None:
+    """Drop any ephemeral notice (menu transitions dismiss feedback)."""
+    try:
+        from unboundcode.agent.terminal_frame import get_frame
+
+        frame = get_frame()
+    except Exception:  # noqa: BLE001 - notices are best-effort
+        return
+    if frame is not None:
+        frame.clear_notice()
+
+
+def _pick_memory_option(
+    console: Console, title: str, items: list[tuple[str, str, str]], default: str
+) -> str | None:
+    """One navigable pick over (value, label, note) rows; None cancels.
+
+    Opening a picker dismisses the previous notice first: pickers suspend
+    the frame, and resume() repaints whatever notice rows are still set,
+    so without this a confirmation would survive every menu transition
+    (the idle-prompt keypress clear never runs inside a menu).
+    """
+    _clear_memory_notice()
+    from unboundcode.terminal_menu import MenuItem, pick
+
+    rows = [
+        MenuItem(value=value, label=label, note=note) for value, label, note in items
+    ]
+    return pick(console, title, rows, default=default or None)
+
+
+def _memory_models_menu(agent: Any, console: Console) -> None:
+    """Interactive global memory stage/model tweaks (menu based)."""
+    from unboundcode.terminal_menu import MenuItem, pick
+
+    while True:
+        # Status goes through the notice slot (replaced each pass, never
+        # appended to the transcript). The picker suspends the frame, so
+        # the status is visible again on resume until the next notice
+        # replaces it or the prompt's first keypress clears it.
+        _memory_status_notice(console)
+        choice = pick(
+            console,
+            "Memory models & stages (global)",
+            [
+                MenuItem("decision", "Decision model & stages…", "menu: model, stages, key, test"),
+                MenuItem("extraction", "Extraction mode…", "off / local / hosted + light model"),
+                MenuItem("recall", "Recall models…", "embedder, ONNX reranker"),
+                MenuItem("done", "Done", ""),
+            ],
+            default="decision",
+        )
+        if choice is None or choice == "done":
+            return
+        if choice == "decision":
+            from unboundcode.decision_menu import run_decision_menu
+
+            run_decision_menu(console)
+            continue
+        if choice == "extraction":
+            _memory_models_extraction(agent, console)
+            continue
+        if choice == "recall":
+            _memory_models_recall(console)
+            continue
+
+
+def _memory_models_extraction(agent: Any, console: Console) -> None:
+    from rich.prompt import Confirm, Prompt
+
+    service = getattr(agent, "memory_service", None)
+    if service is None:
+        _memory_notice(
+            console,
+            "[yellow]No memory service on this session; "
+            "cannot change extraction.[/yellow]",
+        )
+        return
+    current = service.get_extraction()
+    mode = _pick_memory_option(
+        console,
+        "Extraction mode (global)",
+        [
+            ("off", "Off", "no extraction"),
+            ("local", "Local", "built-in deterministic extraction"),
+            ("hosted", "Hosted", "light model produces candidates"),
+        ],
+        default=str(current.get("mode") or "local"),
+    )
+    if mode is None:
+        return
+    model: str | None = current.get("model")
+    confirm_hosted = False
+    if mode == "hosted":
+        chosen = _pick_memory_option(
+            console,
+            "Hosted light model",
+            [
+                ("__keep__", "Keep current", str(model or "none configured")),
+                ("__custom__", "Custom provider/model…", "e.g. openrouter:openai/gpt-4o-mini"),
+            ],
+            default="__keep__" if model else "__custom__",
+        )
+        if chosen is None:
+            return
+        if chosen == "__custom__":
+            entered = Prompt.ask("Light model (provider/model)").strip()
+            if not entered:
+                _memory_notice(console, "[yellow]Cancelled.[/yellow]")
+                return
+            model = entered
+        elif model:
+            model = str(model)
+        else:
+            _memory_notice(console, "[yellow]Choose a custom hosted model first.[/yellow]")
+            return
+        if not Confirm.ask(
+            f"Send capped, redacted session digests to {model} for extraction?"
+        ):
+            _memory_notice(console, "[dim]Cancelled.[/dim]")
+            return
+        confirm_hosted = True
+    try:
+        payload = service.set_extraction(mode, model=model, confirm_hosted=confirm_hosted)
+    except Exception as error:  # noqa: BLE001 - report, keep the session alive
+        _memory_notice(console, f"[red]Could not set extraction: {error}[/red]")
+        return
+    _memory_notice(
+        console,
+        f"[green]Extraction: {payload['mode']}"
+        + (f" · {payload['model']}" if payload.get("model") else "")
+        + "[/green]",
+    )
+
+
+def _memory_models_recall(console: Console) -> None:
+    from rich.prompt import Prompt
+
+    from unboundcode.config import get_settings
+
+    cfg = get_settings().memory
+    choice = _pick_memory_option(
+        console,
+        "Recall models (global)",
+        [
+            ("embedder", "Embedder…", str(getattr(cfg, "embedder", "") or "none")),
+            ("reranker", "ONNX reranker…", str(getattr(cfg, "reranker", "none") or "none")),
+        ],
+        default="embedder",
+    )
+    if choice is None:
+        return
+    if choice == "embedder":
+        value = _pick_memory_option(
+            console,
+            "Embedder (vector recall)",
+            [
+                ("BAAI/bge-small-en-v1.5", "bge-small (bundled)", "default, offline"),
+                ("__custom__", "Custom model id…", ""),
+                ("__off__", "Off (FTS only)", ""),
+            ],
+            default=str(getattr(cfg, "embedder", "") or ""),
+        )
+        if value is None:
+            return
+        if value == "__custom__":
+            value = Prompt.ask("Embedder model id").strip()
+            if not value:
+                return
+        elif value == "__off__":
+            value = ""
+        _write_memory_setting("embedder", value)
+        _memory_notice(
+            console,
+            f"[green]Embedder: {value or 'off (FTS only)'}[/green] "
+            "[dim]Takes effect for new sessions; vectors rebuild on next use.[/dim]",
+        )
+        return
+    if choice == "reranker":
+        current = str(getattr(cfg, "reranker", "none") or "none")
+        value = _pick_memory_option(
+            console,
+            "ONNX reranker (cross-encoder)",
+            [
+                ("none", "Off", "fused order + relevance floor"),
+                ("__custom__", "Custom model dir/name…", "must exist under model_data"),
+            ],
+            default=current if current != "none" else "none",
+        )
+        if value is None:
+            return
+        if value == "__custom__":
+            value = Prompt.ask("Reranker model dir or name").strip() or "none"
+        _write_memory_setting("reranker", value)
+        note = (
+            " [dim]Takes effect for new sessions; "
+            "missing models fall back silently.[/dim]"
+            if value != "none"
+            else ""
+        )
+        _memory_notice(console, f"[green]ONNX reranker: {value}[/green]{note}")
+        return
+
+
+async def handle_memory_models_command(
+    text: str,
+    *,
+    agent: Any | None = None,
+    output: Console | None = None,
+) -> bool:
+    """Handle ``/memory-models`` typed inside an interactive session.
+
+    Bare ``/memory-models`` opens the menu (status + pickers). With
+    arguments it acts directly, for scripts and quick toggles:
+
+        /memory-models status
+        /memory-models extraction off|local|hosted [provider/model]
+        /memory-models decision test
+
+    All settings are global (``~/.unboundcode/config.yaml``), shared by
+    every project and session — never session-scoped. Returns ``False``
+    when *text* is not this command, so the caller treats it as chat input.
+    """
+
+    stripped = text.strip()
+    if not is_memory_models_command(stripped):
+        return False
+    out = output or console
+    parts = stripped.split()
+    sub = parts[1].lower() if len(parts) > 1 else ""
+
+    if sub in ("", "menu"):
+        _memory_models_menu(agent, out)
+        return True
+    if sub == "status":
+        _memory_status_notice(out)
+        return True
+    if sub == "extraction":
+        if len(parts) < 3 or parts[2].lower() not in ("off", "local", "hosted"):
+            _memory_notice(
+                out,
+                "[yellow]Usage: /memory-models extraction "
+                "off|local|hosted [provider/model][/yellow]",
+            )
+            return True
+        service = (
+            getattr(agent, "memory_service", None) if agent is not None else None
+        )
+        if service is None:
+            _memory_notice(
+                out,
+                "[yellow]No memory service on this session; "
+                "cannot change extraction.[/yellow]",
+            )
+            return True
+        mode = parts[2].lower()
+        model = " ".join(parts[3:]).strip() or None
+        confirm_hosted = False
+        if mode == "hosted":
+            if model is None:
+                model = service.get_extraction().get("model")
+            if not model:
+                _memory_notice(
+                    out,
+                    "[yellow]Hosted needs a model: /memory-models "
+                    "extraction hosted <provider/model>[/yellow]",
+                )
+                return True
+            from rich.prompt import Confirm
+
+            if not Confirm.ask(
+                f"Send capped, redacted session digests to {model} "
+                "for extraction?"
+            ):
+                _memory_notice(out, "[dim]Cancelled.[/dim]")
+                return True
+            confirm_hosted = True
+        try:
+            payload = service.set_extraction(
+                mode, model=model, confirm_hosted=confirm_hosted
+            )
+        except Exception as error:  # noqa: BLE001 - report, keep the session alive
+            _memory_notice(out, f"[red]Could not set extraction: {error}[/red]")
+            return True
+        _memory_notice(
+            out,
+            f"[green]Extraction: {payload['mode']}"
+            + (f" · {payload['model']}" if payload.get("model") else "")
+            + "[/green]",
+        )
+        return True
+    if sub == "decision":
+        if len(parts) > 2 and parts[2].lower() == "test":
+            from unboundcode.memstore import decision_settings
+
+            try:
+                result = decision_settings.test_call()
+            except Exception as error:  # noqa: BLE001 - report, keep the session alive
+                _memory_notice(out, f"[red]Decision test failed: {error}[/red]")
+                return True
+            _memory_notice(
+                out,
+                f"[green]Decision test ok: P(durable)={result['probability']:.2f}, "
+                f"{result['latency_ms']:.0f} ms, ${result['cost_usd']:.6f}[/green]",
+            )
+            return True
+        from unboundcode.decision_menu import run_decision_menu
+
+        run_decision_menu(out)
+        return True
+
+    _memory_notice(
+        out,
+        "[yellow]Usage: /memory-models [status|"
+        "extraction off|local|hosted [model]|decision [test]][/yellow]",
+    )
+    return True
+
+
 def _audit_transfer(action: str, *, project: str, data: dict[str, Any]) -> None:
     """Record a CLI memory transfer without logging fact content."""
 

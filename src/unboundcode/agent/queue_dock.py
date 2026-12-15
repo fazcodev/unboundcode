@@ -421,7 +421,8 @@ def _command_panel(state: QueueUIState) -> Panel | None:
         index = start + offset
         selected = index == state.command_index
         style = "reverse" if selected else ""
-        label = Text(spec.name, style=style, no_wrap=True)
+        label = Text(no_wrap=True)
+        label.append(spec.name, style=style)
         if spec.takes_arg:
             label.append("  ⋯", style=style or "cyan")
         if spec.state:
@@ -429,8 +430,10 @@ def _command_panel(state: QueueUIState) -> Panel | None:
             label.append("   ")
             label.append(
                 f"{mark} {spec.state}",
-                style=style or (
-                    "bold green" if spec.state == "ON" else "dim"
+                style=(
+                    "bold green"
+                    if spec.state == "ON"
+                    else (style or "dim")
                 ),
             )
         table.add_row(label, Text(spec.description, style=style))

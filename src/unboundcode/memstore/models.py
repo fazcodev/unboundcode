@@ -183,6 +183,11 @@ class SearchHit:
     matched_by: str = "fts"
     stale: bool = False
     file_match: bool = False
+    # Deterministic relevance evidence for the no-reranker floor (see
+    # rerank.apply_relevance_floor). Defaults keep every existing
+    # construction site valid; the floor treats unset evidence as weak.
+    matched_terms: int = 0
+    subject_match: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -190,6 +195,8 @@ class SearchHit:
             "score": self.score,
             "rank": self.rank,
             "matched_by": self.matched_by,
+            "matched_terms": self.matched_terms,
+            "subject_match": self.subject_match,
         }
 
 

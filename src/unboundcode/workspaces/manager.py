@@ -578,6 +578,73 @@ class WorkspaceManager:
             return []
         return [p for p in completed.stdout.split("\0") if p]
 
+    def discard_all_changes(self, workspace: Workspace) -> list[str]:
+        """Discard every session change and reset the workspace to base.
+
+        Stay-isolated counterpart of ``abort`` (which deletes the whole
+        workspace): committed turn work, uncommitted edits, staged files,
+        and untracked files all go, and the working tree returns to the
+        base snapshot. Unlike ``reject-all`` (which only records decisions
+        for conflicted paths and still needs ``resolve``), this applies
+        immediately. Main is never touched.
+
+        Returns the paths that were changed relative to base (committed
+        or not), for reporting. Raises WorkspaceError when the reset
+        cannot be verified clean afterwards.
+        """
+        # Report first: committed diff vs base plus uncommitted paths.
+        changed = set(self.changed_files(workspace))
+        status = _git(
+            workspace.repo,
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            check=False,
+        )
+        if status.returncode == 0:
+            for entry in status.stdout.split("\0"):
+                if len(entry) > 3:
+                    changed.add(entry[3:])
+        # Hard reset to base: drops committed turn commits (branch pointer
+        # moves back) plus staged and unstaged modifications. (git reset
+        # has no -f; submodule contents are reset explicitly below.)
+        _git(workspace.repo, "reset", "--hard", workspace.base_sha)
+        # Remove untracked files/dirs (new files the session created).
+        _git(workspace.repo, "clean", "-fdx")
+        # Submodule contents: reset each provisioned submodule to the
+        # gitlink recorded at base, then clean it, so submodule edits and
+        # new files inside them are discarded too.
+        for rel in workspace.submodule_paths:
+            if rel in workspace.unprovisioned_submodules:
+                continue
+            sub = workspace.repo / rel
+            if not (sub / ".git").exists():
+                continue
+            _git(sub, "reset", "--hard", check=False)
+            _git(sub, "clean", "-fdx", check=False)
+        # A conflict round's decisions are moot once everything is back at
+        # base; clear them and return the workspace to active.
+        workspace.resolution_decisions.clear()
+        workspace.state = "active"
+        workspace.updated_at = time.time()
+        workspace.save()
+        # Verify: the tree must now match base exactly.
+        after = _git(
+            workspace.repo,
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            check=False,
+        )
+        if after.returncode != 0 or after.stdout.strip():
+            raise WorkspaceError(
+                "DISCARD_FAILED",
+                "workspace reset to base but the tree is not clean afterwards; "
+                "run git status in the workspace to inspect",
+            )
+        return sorted(changed)
+
     # ── merge-back ──────────────────────────────────────────────────────────
 
     def _main_now_commit(self, workspace: Workspace) -> str:

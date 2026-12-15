@@ -260,6 +260,66 @@ def test_executor_abort_workspace_returns_to_shared(tmp_path: Path):
     assert not (tmp_path / "config" / "workspaces" / "sess-10").exists()
 
 
+def test_discard_all_changes_stays_isolated_and_resets_to_base(tmp_path: Path):
+    """discard-all: committed + uncommitted + untracked all go, still isolated."""
+    main = init_repo(tmp_path / "repo", files={"a.txt": "one\n", "b.txt": "two\n"})
+    executor = _executor(main, tmp_path)
+
+    async def scenario():
+        workspace = await executor.enter_isolated_workspace("sess-discard")
+        # Committed turn work.
+        (workspace.repo / "a.txt").write_text("committed edit\n", encoding="utf-8")
+        assert await executor.commit_workspace_turn("turn one")
+        # Uncommitted edit + a brand-new untracked file.
+        (workspace.repo / "b.txt").write_text("uncommitted edit\n", encoding="utf-8")
+        (workspace.repo / "new.txt").write_text("brand new\n", encoding="utf-8")
+
+        discarded = await executor.discard_all_workspace_changes()
+
+        assert set(discarded) == {"a.txt", "b.txt", "new.txt"}
+        # Still isolated in the same workspace; only the changes are gone.
+        assert executor.workspace_mode == "isolated"
+        assert executor.workspace is workspace
+        assert (workspace.repo / "a.txt").read_text(encoding="utf-8") == "one\n"
+        assert (workspace.repo / "b.txt").read_text(encoding="utf-8") == "two\n"
+        assert not (workspace.repo / "new.txt").exists()
+        assert executor.workspace_status()["changed_files"] == []
+        await executor.abort_workspace()
+
+    asyncio.run(scenario())
+    # Main was never touched.
+    assert (main / "a.txt").read_text(encoding="utf-8") == "one\n"
+    assert (main / "b.txt").read_text(encoding="utf-8") == "two\n"
+
+
+def test_discard_all_clears_conflict_state(tmp_path: Path):
+    """discard-all after a conflict: decisions cleared, state back to active."""
+    main = init_repo(tmp_path / "repo", files={"a.txt": "base\n"})
+    manager = _manager(tmp_path)
+    workspace = manager.provision(main, "sess-discard-conflict")
+
+    (workspace.repo / "a.txt").write_text("session\n", encoding="utf-8")
+    assert manager.commit_turn(workspace, "session edit")
+    (main / "a.txt").write_text("main\n", encoding="utf-8")
+    run_git(main, "add", "-A")
+    run_git(main, "commit", "-q", "-m", "main edit")
+
+    assert manager.merge_back(workspace).outcome == "conflict"
+    assert workspace.state == "conflict"
+    manager.decide_all_resolutions(workspace, "reject")
+    assert workspace.resolution_decisions == {"a.txt": "reject"}
+
+    discarded = manager.discard_all_changes(workspace)
+
+    assert discarded == ["a.txt"]
+    assert workspace.state == "active"
+    assert workspace.resolution_decisions == {}
+    # Back at the base snapshot (not main's version — that is reject+resolve).
+    assert (workspace.repo / "a.txt").read_text(encoding="utf-8") == "base\n"
+    assert manager.changed_files(workspace) == []
+    assert (main / "a.txt").read_text(encoding="utf-8") == "main\n"
+
+
 def test_sync_advances_base_when_non_overlapping(tmp_path: Path):
     main = init_repo(tmp_path / "repo", files={"a.txt": "one\n", "b.txt": "two\n"})
     manager = _manager(tmp_path)
@@ -1015,33 +1075,176 @@ def test_worktree_busy_refusal_reason(tmp_path: Path):
 
 
 def test_worktree_badge_reflects_isolated_state(tmp_path: Path):
-    """The suggestion badge mirrors executor state for /worktree, like
+    """The suggestion badge mirrors the session state for /worktree, like
     /auto-approve's ON/OFF badge."""
     from types import SimpleNamespace
 
+    from unboundcode.workspace_state import worktree_command_state
+
     main = init_repo(tmp_path / "repo", files={"a.txt": "one\n"})
     executor = _executor(main, tmp_path)
-    agent = SimpleNamespace(tool_executor=executor)
+    session = SimpleNamespace(metadata={})
+    agent = SimpleNamespace(
+        tool_executor=executor,
+        conv_session=session,
+        _workspace_restore_pending=False,
+    )
 
-    def badge(name: str) -> str:
-        from unboundcode.cli_auto_approve import command_state
-
-        auto = command_state(agent, name)
-        if auto:
-            return auto
-        if name.casefold() == "/worktree":
-            return "ON" if executor.workspace is not None else "OFF"
-        return ""
-
-    assert badge("/worktree") == "OFF"
+    assert worktree_command_state(agent, "/worktree") == "OFF"
 
     async def scenario():
         await executor.enter_isolated_workspace("sess-badge")
-        assert badge("/worktree") == "ON"
+        assert worktree_command_state(agent, "/worktree") == "ON"
         await executor.abort_workspace()
-        assert badge("/worktree") == "OFF"
+        assert worktree_command_state(agent, "/worktree") == "OFF"
 
     asyncio.run(scenario())
+
+    # A resumed session shows ON before its first turn re-enters the workspace.
+    session.metadata["workspace_isolated"] = True
+    agent._workspace_restore_pending = True
+    assert worktree_command_state(agent, "/worktree") == "ON"
+
+
+def test_resumed_worktree_toggle_turns_off_and_merges(tmp_path: Path):
+    """After a resume the saved ON state restores the workspace before the
+    bare /worktree toggle merges it back and saves OFF."""
+    import io
+    from types import SimpleNamespace
+
+    from rich.console import Console
+
+    from unboundcode.cli import _handle_worktree_command
+    from unboundcode.sessions.manager import WORKSPACE_ISOLATED_STATE
+
+    main = init_repo(tmp_path / "repo", files={"a.txt": "one\n"})
+    executor = _executor(main, tmp_path)
+    persisted: dict[str, bool] = {}
+
+    class FakeStore:
+        def append_state(self, key, state):
+            persisted.update(state)
+            return True
+
+    async def provision():
+        workspace = await executor.enter_isolated_workspace("sess-resume-toggle")
+        (workspace.repo / "a.txt").write_text("changed\n", encoding="utf-8")
+        assert await executor.commit_workspace_turn()
+        executor.detach_isolated_workspace()
+
+    asyncio.run(provision())
+    agent = SimpleNamespace(
+        tool_executor=executor,
+        conversation_id="sess-resume-toggle",
+        session_store=FakeStore(),
+        session_key="k",
+        conv_session=SimpleNamespace(metadata={WORKSPACE_ISOLATED_STATE: True}),
+        _workspace_restore_pending=True,
+    )
+    console = Console(file=io.StringIO())
+
+    asyncio.run(_handle_worktree_command("/worktree", agent, console))
+
+    assert executor.workspace is None
+    assert executor.workspace_mode == "shared"
+    assert persisted.get(WORKSPACE_ISOLATED_STATE) is False
+    assert (main / "a.txt").read_text(encoding="utf-8") == "changed\n"
+
+
+def test_switch_session_tracks_each_sessions_worktree_state(tmp_path: Path):
+    """Switching sessions leaves the old workspace on disk and marks whether
+    the target session must re-enter isolated mode."""
+    from types import SimpleNamespace
+
+    from unboundcode.sessions.manager import (
+        WORKSPACE_ISOLATED_STATE,
+        SessionStore,
+    )
+    from unboundcode.sessions.open_lock import (
+        acquire_session_open,
+        release_session_open,
+    )
+    from unboundcode.sessions.resume import switch_session
+
+    main = init_repo(tmp_path / "repo", files={"a.txt": "one\n"})
+    executor = _executor(main, tmp_path)
+    store = SessionStore(tmp_path / "sessions")
+    isolated = store.create(agent_id="unboundcode", session_id="iso00001")
+    shared = store.create(agent_id="unboundcode", session_id="shr00001")
+    store.append_state(isolated.key, {WORKSPACE_ISOLATED_STATE: True})
+    store.append_state(shared.key, {WORKSPACE_ISOLATED_STATE: False})
+    isolated = store.reload(isolated.key)
+    shared = store.reload(shared.key)
+
+    async def enter():
+        await executor.enter_isolated_workspace("iso00001")
+
+    asyncio.run(enter())
+    assert executor.workspace is not None
+    workspace_repo = executor.workspace.repo
+
+    acquire_session_open(store.sessions_dir, isolated.key)
+    agent = SimpleNamespace(
+        session_store=store,
+        conv_session=isolated,
+        session_key=isolated.key,
+        conversation_id=isolated.key.session_id,
+        tool_executor=executor,
+        reset=lambda: None,
+        approval_context=SimpleNamespace(auto_approve_ask=False),
+        provider=SimpleNamespace(
+            config=SimpleNamespace(model="m1"),
+            provider_name="openai",
+            reasoning_effort="",
+        ),
+        router=None,
+        _workspace_restore_pending=False,
+    )
+    try:
+        assert switch_session(agent, str(shared.key)) == shared.key.session_id
+        assert executor.workspace is None
+        assert executor.workspace_mode == "shared"
+        assert workspace_repo.exists()
+        assert agent._workspace_restore_pending is False
+
+        assert switch_session(agent, str(isolated.key)) == isolated.key.session_id
+        assert agent._workspace_restore_pending is True
+    finally:
+        release_session_open(shared.key)
+        release_session_open(isolated.key)
+
+
+def test_worktree_on_badge_is_green_even_when_selected():
+    """The ON text stays green when its /worktree row is highlighted."""
+    from types import SimpleNamespace
+
+    from rich.console import Console
+
+    from unboundcode.agent import chat_prompt
+    from unboundcode.workspace_state import worktree_command_state
+
+    agent = SimpleNamespace(
+        tool_executor=SimpleNamespace(workspace=None),
+        _workspace_restore_pending=True,
+    )
+    chat_prompt.set_command_state_provider(
+        lambda name: worktree_command_state(agent, name)
+    )
+    try:
+        console = Console(
+            record=True,
+            width=100,
+            force_terminal=True,
+            color_system="standard",
+        )
+        console.print(
+            chat_prompt.render_prompt(chat_prompt.PromptState(text="/worktree"))
+        )
+        styled = console.export_text(styles=True)
+    finally:
+        chat_prompt.set_command_state_provider(None)
+
+    assert "\x1b[1;32m● ON" in styled
 
 
 def test_isolated_policy_blocks_main_tree_writes(tmp_path: Path):

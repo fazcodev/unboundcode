@@ -941,6 +941,9 @@ class EnhancedAgentLoop(AgentEvents):
             )
             self.console.print("[green]Isolated workspace restored.[/green]")
         except Exception as error:  # noqa: BLE001 - stay shared on failure
+            from unboundcode.workspace_state import persist_workspace_isolated
+
+            persist_workspace_isolated(self, False)
             self.console.print(
                 f"[yellow]Could not restore isolated workspace ({error}); "
                 "continuing in shared mode.[/yellow]"

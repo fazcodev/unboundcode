@@ -1,10 +1,10 @@
 """``@path`` suggestions for the interactive prompt and the queue dock.
 
-The palette indexes the workspace with the same ignore rules as the file tools
-(``.gitignore``, ``.ignore``, generated directories, hidden names), so it never
-suggests vendored or secret files. Files and directories are both listed;
-choosing a directory keeps the palette open with a trailing slash so the user
-can keep drilling, while choosing a file inserts a trailing space and closes.
+The palette indexes the real workspace tree, independent of git: untracked,
+ignored, and hidden paths are all listed. Only ``.git`` metadata is skipped.
+Files and directories are both listed; choosing a directory keeps the palette
+open with a trailing slash so the user can keep drilling, while choosing a file
+inserts a trailing space and closes.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from rich.text import Text
 
 from unboundcode.tools.pyops import iter_project_paths
 
-MAX_INDEX = 20_000
+MAX_INDEX = 100_000
 MAX_RESULTS = 500
 MAX_VISIBLE = 8
 # The index lives across keystrokes and is refreshed when a turn ends, so
