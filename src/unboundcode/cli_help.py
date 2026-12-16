@@ -34,6 +34,9 @@ SESSION_COMMANDS: tuple[tuple[str, str], ...] = (
         "Checkpoint the context now (focus text steers the summary), show "
         "token use and thresholds, or toggle auto-compaction for this session",
     ),
+    ("/trust [on|off]", "Toggle folder trust for this project (loads its docs, skills, memory, hooks, and LSP)"),
+    ("/permissions", "List or remove saved per-project shell prefix rules"),
+    ("/reveal-secrets [seconds]", "Show vendor secrets in model context briefly"),
     ("/allow <path>", "Allow a directory root (default: this project; --global for all sessions)"),
     ("/deny <glob>", "Deny a path or glob (default: this project; --global for all sessions)"),
     ("/unallow <path>", "Remove an allow entry (--global/--project selects the list)"),

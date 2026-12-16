@@ -585,6 +585,7 @@ def import_stream(
         "skipped_reasons": {},
         "errors": [],
         "links": 0,
+        "global_facts": 0,
         "records": 0,
         "bytes": 0,
         "ok": True,
@@ -684,6 +685,8 @@ def import_stream(
             if len(report["errors"]) < MAX_REPORT_ERRORS:
                 report["errors"].append({"line": line_number, "message": str(error)})
             continue
+        if str(values.get("scope") or "") == "global":
+            report["global_facts"] += 1
         pending.append(values)
         if len(pending) >= size:
             flush()

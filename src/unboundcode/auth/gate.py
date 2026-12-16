@@ -165,6 +165,16 @@ def _saved_prefix_matches(tool_name: str, args: dict[str, Any]) -> bool:
     return isinstance(command, str) and matches_prefix(tool_name, command)
 
 
+def _note_blocked(context: ApprovalContext, tool_name: str, args: dict[str, Any]) -> None:
+    """C2: keep a short list of blocked actions for failure notices."""
+    command = args.get("command") if isinstance(args, dict) else None
+    detail = f"{tool_name}: {command}" if command else tool_name
+    detail = str(detail)[:300]
+    if detail not in context.blocked_commands:
+        context.blocked_commands.append(detail)
+        del context.blocked_commands[:-5]
+
+
 def _never_auto_approve(tool_name: str, args: dict[str, Any]) -> bool:
     if tool_name in _NEVER_AUTO_APPROVE:
         return True
@@ -185,6 +195,8 @@ class ApprovalContext:
 
     auto_approve_ask: bool = False
     auto_approve_tools: set[str] = field(default_factory=set)
+    # C2: actions that asked for approval but could not get a prompt.
+    blocked_commands: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -478,6 +490,7 @@ class PermissionGate:
         if mode == "ask":
             if _never_auto_approve(tool_name, args):
                 if prompter is None:
+                    _note_blocked(context, tool_name, args)
                     return self._deny(
                         display_name,
                         f"Tool '{tool_name}' always requires a human prompt",
@@ -502,6 +515,7 @@ class PermissionGate:
                 if allowed:
                     method = "user"
                 else:
+                    _note_blocked(context, tool_name, args)
                     return self._deny(
                         display_name,
                         "Permission denied by user",
@@ -523,6 +537,7 @@ class PermissionGate:
 
                 if is_attachment:
                     if choice != "y":
+                        _note_blocked(context, tool_name, args)
                         return self._deny(
                             display_name,
                             "Permission denied by user",
@@ -544,6 +559,7 @@ class PermissionGate:
                         command = str(args.get("command") or "")
                         prefix = shell_prefix_for_command(command)
                         if not prefix:
+                            _note_blocked(context, tool_name, args)
                             return self._deny(
                                 display_name,
                                 "t is not available for compound shell commands; use y for this one",
@@ -558,6 +574,7 @@ class PermissionGate:
                 elif choice == "y":
                     method = "user"
                 else:
+                    _note_blocked(context, tool_name, args)
                     return self._deny(
                         display_name,
                         "Permission denied by user",
@@ -566,6 +583,7 @@ class PermissionGate:
                         denied_by="user",
                     )
             else:
+                _note_blocked(context, tool_name, args)
                 return self._deny(
                     display_name,
                     f"Tool '{tool_name}' requires approval and no prompt is available",

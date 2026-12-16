@@ -26,7 +26,9 @@ import json
 import logging
 import os
 import secrets
+import re
 import socket
+import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -1445,6 +1447,10 @@ class Messenger:
         # Per-chat numbered /model choice: the usable (provider, model)
         # pairs shown by the last /model reply.
         self._model_pending: dict[str, list[tuple[str, str]]] = {}
+        # M3: per-chat /pair attempt timestamps (10 attempts / 10 minutes).
+        self._pair_attempts: dict[str, list[float]] = {}
+        # C2: daemon ASK prompts waiting for a YES/NO reply in a paired chat.
+        self._daemon_approvals: dict[str, dict[str, Any]] = {}
         self._config_path = (
             Path(config_path)
             if config_path is not None
@@ -2344,6 +2350,56 @@ class Messenger:
             "Attached sessions keep their own effort."
         )
 
+    def register_daemon_approval(
+        self,
+        platform: str,
+        chat_id: str,
+        *,
+        timeout: float = 600.0,
+    ) -> tuple[str, threading.Event, dict[str, Any]]:
+        """C2: register one pending approval and return its code."""
+
+        now = time.time()
+        for key in list(self._daemon_approvals):
+            if float(self._daemon_approvals[key].get("expires", 0)) <= now:
+                self._daemon_approvals.pop(key, None)
+        code = secrets.token_hex(2)
+        state: dict[str, Any] = {
+            "platform": str(platform),
+            "chat_id": str(chat_id),
+            "approved": False,
+            "expires": now + max(1.0, float(timeout)),
+        }
+        event = threading.Event()
+        state["event"] = event
+        self._daemon_approvals[code] = state
+        return code, event, state
+
+    def resolve_daemon_approval(
+        self,
+        platform: str,
+        chat_id: str,
+        approved: bool,
+        code: str,
+    ) -> bool | None:
+        state = self._daemon_approvals.get(str(code).lower())
+        if state is None:
+            return None
+        if time.time() > float(state.get("expires", 0)):
+            self._daemon_approvals.pop(str(code).lower(), None)
+            return None
+        if (
+            str(state.get("platform")) != str(platform)
+            or str(state.get("chat_id")) != str(chat_id)
+        ):
+            return None
+        state["approved"] = bool(approved)
+        self._daemon_approvals.pop(str(code).lower(), None)
+        event = state.get("event")
+        if isinstance(event, threading.Event):
+            event.set()
+        return bool(approved)
+
     async def handle_incoming(self, msg: IncomingMessage) -> str | None:
         """Process an incoming message from any platform.
 
@@ -2370,6 +2426,24 @@ class Messenger:
         from unboundcode.messaging_attach import attachment_for_chat
 
         if attachment_for_chat(msg.platform, msg.chat_id) is not None:
+            return None
+
+        # C2: a reply to a daemon approval question stops here, not the model.
+        approval = re.fullmatch(r"(?i)(yes|no)\s+([0-9a-f]{4})", text)
+        if approval:
+            decided = self.resolve_daemon_approval(
+                msg.platform.value,
+                msg.chat_id,
+                approval.group(1).upper() == "YES",
+                approval.group(2).lower(),
+            )
+            if decided is not None:
+                return "\u2705 Approved." if decided else "\u274c Denied."
+            await self.send(
+                "That approval code is unknown or already answered.",
+                platform=msg.platform,
+                chat_id=msg.chat_id,
+            )
             return None
 
         from unboundcode.config import get_settings
@@ -2406,6 +2480,18 @@ class Messenger:
 
         if text == "/pair" or text.startswith("/pair "):
             code = text.partition(" ")[2].strip()
+            # M3: limit pairing attempts per chat to stop spam and guessing.
+            attempt_key = f"{msg.platform.value}:{msg.chat_id}"
+            now = time.time()
+            attempts = [
+                stamp
+                for stamp in self._pair_attempts.get(attempt_key, [])
+                if now - stamp < 600
+            ]
+            if len(attempts) >= 10:
+                return "⛔ Too many pairing attempts. Wait 10 minutes and try again."
+            attempts.append(now)
+            self._pair_attempts[attempt_key] = attempts
             if code and self.pairing_full(msg.platform, msg.chat_id):
                 from unboundcode.config import get_settings
 
@@ -2422,6 +2508,7 @@ class Messenger:
                 sender_id=msg.sender_id,
                 chat_type=msg.chat_type,
             ):
+                self._pair_attempts.pop(attempt_key, None)
                 # H5: tell the existing owner about the new pairing.
                 owner = self._owner_chat_ids.get(msg.platform)
                 if owner and owner != msg.chat_id:
@@ -2687,7 +2774,7 @@ class Messenger:
                 from unboundcode.autonomous.daemon import DaemonTask
                 task = DaemonTask(
                     description=task_desc,
-                    source=f"messaging:{msg.platform.value}",
+                    source=f"messaging:{msg.platform.value}:{msg.chat_id}",
                     project_path="",
                 )
                 task_id = queue.push(task)

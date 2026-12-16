@@ -163,6 +163,7 @@ class ToolExecutor:
         self._checkpoint_store: Any | None = None
         self.checkpoint_ids: list[str] = []
         self.checkpoint_quota_exceeded = False
+        self._turn_tool_calls = 0
         self._turn_session_key = ""
         # Failure-triggered memory hints (plan items 2-4). Injected by the
         # loop, which owns the memory service and the builder's shown-map.
@@ -195,6 +196,7 @@ class ToolExecutor:
     def begin_turn(self, session_key: str = "") -> None:
         self.budget.reset()
         self.retry.begin_turn()
+        self._turn_tool_calls = 0
         # A loop may have been constructed before its event loop existed, so
         # warm here, on the first turn, where a loop is guaranteed. This runs
         # before the model call and never blocks it; diagnostics are optional.
@@ -679,6 +681,13 @@ class ToolExecutor:
         }
 
     def _limits(self) -> dict[str, Any]:
+        from unboundcode.auth.policy import SandboxPolicy
+
+        sandbox = SandboxPolicy.from_settings(self.settings, project_path=self.working)
+        shell_timeout = min(
+            int(self.settings.tools.shell_timeout_default),
+            max(1, int(sandbox.exec_timeout_seconds)),
+        )
         return {
             "max_bytes": limits.READ_BYTES,
             "max_lines": limits.READ_LINES,
@@ -692,7 +701,7 @@ class ToolExecutor:
             "shell_stdout_bytes": limits.SHELL_STDOUT,
             "shell_stderr_bytes": limits.SHELL_STDERR,
             "shell_combined_bytes": limits.SHELL_COMBINED,
-            "shell_timeout": int(self.settings.tools.shell_timeout_default),
+            "shell_timeout": shell_timeout,
             "shell_log_bytes": limits.SHELL_LOG,
         }
 
@@ -1041,6 +1050,20 @@ class ToolExecutor:
         if problems:
             return self.invalid_arguments_result(
                 "; ".join(problems), tool.name, tool=tool, signature=signature
+            )
+
+        # M7: enforce the policy's per-turn tool-call cap.
+        from unboundcode.auth.policy import SandboxPolicy
+
+        turn_policy = SandboxPolicy.from_settings(
+            self.settings, project_path=self.working
+        )
+        self._turn_tool_calls += 1
+        if self._turn_tool_calls > int(turn_policy.max_tool_calls_per_turn):
+            return self._error(
+                "RESOURCE_LIMIT",
+                f"Tool call limit reached for this turn "
+                f"({turn_policy.max_tool_calls_per_turn}). Finish and answer.",
             )
 
         if tool.name in TOOL_TO_OP:

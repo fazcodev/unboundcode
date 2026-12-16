@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from pathlib import Path
 from typing import Any
 
 from unboundcode.auth.capabilities import Capability
@@ -51,6 +52,19 @@ async def _run_git(args: list[str], cwd: str, timeout: float) -> tuple[int, str,
     git = resolve_binary("git", workspace=cwd)
     if git is None:
         return 127, "", "git was not found in PATH (or points inside the workspace)"
+    # L5: in an untrusted folder, block repository git hooks for agent calls.
+    action = args[0] if args else ""
+    if action in ("pull", "checkout", "commit", "merge"):
+        try:
+            from unboundcode.folder_trust import is_folder_trusted
+
+            trusted = is_folder_trusted(cwd)
+        except Exception:  # noqa: BLE001 - fail closed for hooks
+            trusted = False
+        if not trusted:
+            empty_hooks = Path.home() / ".unboundcode" / "empty-hooks"
+            empty_hooks.mkdir(parents=True, exist_ok=True)
+            args = ["-c", f"core.hooksPath={empty_hooks}", *args]
     process = await asyncio.create_subprocess_exec(
         git,
         *args,

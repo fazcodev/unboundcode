@@ -22,7 +22,14 @@ async def list_skills():
                 "name": name,
                 "description": skill.description,
                 "steps": len(skill.steps),
-                "steps_preview": [getattr(s, 'description', 'step')[:50] for s in skill.steps[:3]],
+                "steps_preview": [
+                    (str(getattr(s, "description", "step"))[:80] + (
+                        f" \u2014 {str(s.command)[:140]}"
+                        if getattr(s, "command", None)
+                        else ""
+                    ))
+                    for s in skill.steps[:3]
+                ],
             }
             for name, skill in skills.items()
         ]
@@ -44,7 +51,13 @@ async def get_skill(name: str):
     return {
         "name": skill.name,
         "description": skill.description,
-        "steps": skill.steps,
+        "steps": [
+            {
+                "description": str(getattr(s, "description", "step")),
+                "command": getattr(s, "command", None),
+            }
+            for s in skill.steps
+        ],
     }
 
 

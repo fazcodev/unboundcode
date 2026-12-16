@@ -19,6 +19,11 @@ from unboundcode.tools.execution import ToolExecutor
 pytestmark = pytest.mark.skipif(GIT is None, reason="git is required")
 
 
+@pytest.fixture(autouse=True)
+def _trust_test_folder(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("UNBOUNDCODE_TRUST_FOLDER", "1")
+
+
 @pytest.fixture
 def config(tmp_path: Path) -> MemoryConfig:
     return MemoryConfig(

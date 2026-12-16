@@ -411,6 +411,78 @@ class AgentDaemon:
                     "file_edit",
                     "file_move",
                 }
+                # C2 step 5: messaging tasks route ASK to the originating
+                # paired chat through the messenger approval code flow.
+                if task.source.startswith("messaging:"):
+                    source_parts = task.source.split(":", 2)
+                    platform_name = source_parts[1] if len(source_parts) > 1 else ""
+                    chat_id = source_parts[2] if len(source_parts) > 2 else ""
+                    if platform_name and chat_id:
+                        from unboundcode.messaging import Platform, get_messenger
+
+                        approval_messenger = get_messenger()
+                        approval_loop = asyncio.get_running_loop()
+
+                        def _chat_prompter(
+                            tool_name: str,
+                            arguments: dict[str, Any],
+                            reason: str,
+                            *,
+                            _platform: str = platform_name,
+                            _chat_id: str = chat_id,
+                        ) -> str:
+                            timeout = 600.0
+                            code, event, state = approval_messenger.register_daemon_approval(
+                                _platform, _chat_id, timeout=timeout
+                            )
+                            lines = [f"Approve `{tool_name}`?"]
+                            if isinstance(arguments, dict):
+                                command = str(arguments.get("command") or "")
+                                if command:
+                                    lines.append(f"Command: `{command[:500]}`")
+                                env_names = arguments.get("env")
+                                if isinstance(env_names, list) and env_names:
+                                    lines.append(
+                                        "Env: "
+                                        + ", ".join(str(n) for n in env_names[:10])
+                                    )
+                            if reason:
+                                lines.append(f"Reason: {str(reason)[:150]}")
+                            lines.append(
+                                f"Reply YES {code} or NO {code}. "
+                                "No reply in 10 minutes denies and stops the task."
+                            )
+                            question = "\n".join(lines)
+                            try:
+                                sent = asyncio.run_coroutine_threadsafe(
+                                    approval_messenger.send(
+                                        question, Platform(_platform), _chat_id
+                                    ),
+                                    approval_loop,
+                                ).result(timeout=10)
+                            except Exception:  # noqa: BLE001 - no chat means deny
+                                sent = False
+                            if not sent:
+                                approval_messenger._daemon_approvals.pop(code, None)  # noqa: SLF001
+                                return "n"
+                            answered = event.wait(timeout)
+                            if not answered:
+                                approval_messenger._daemon_approvals.pop(code, None)  # noqa: SLF001
+                                try:
+                                    asyncio.run_coroutine_threadsafe(
+                                        approval_messenger.send(
+                                            "Approval timed out. The task stopped.",
+                                            Platform(_platform),
+                                            _chat_id,
+                                        ),
+                                        approval_loop,
+                                    )
+                                except Exception:  # noqa: BLE001
+                                    pass
+                                return "n"
+                            return "y" if state.get("approved") else "n"
+
+                        agent.external_prompter = _chat_prompter
 
             # Proactive tasks bail faster on stuck detection (2 warnings instead of 3)
             if is_proactive:
@@ -459,6 +531,19 @@ class AgentDaemon:
                     f"Task timed out after {task_timeout}s. "
                     f"Partial work may have been completed."
                 )
+
+            # C2: show blocked actions in the result notice for local sources.
+            try:
+                blocked_actions = list(
+                    getattr(agent.approval_context, "blocked_commands", [])
+                ) if agent is not None else []
+                if blocked_actions and not task.source.startswith("messaging:"):
+                    result = (result or "") + (
+                        "\n\nBlocked actions that needed approval:\n"
+                        + "\n".join(f"- {item}" for item in blocked_actions)
+                    )
+            except Exception:  # noqa: BLE001
+                pass
 
             # Mark complete
             elapsed = time.time() - task_start
@@ -525,7 +610,19 @@ class AgentDaemon:
 
         except Exception as e:
             elapsed = time.time() - task_start
-            self.queue.fail(task.task_id, str(e))
+            error_text = str(e)
+            try:
+                blocked_actions = list(
+                    getattr(agent.approval_context, "blocked_commands", [])
+                ) if agent is not None else []
+                if blocked_actions and not task.source.startswith("messaging:"):
+                    error_text += (
+                        "\n\nBlocked actions that needed approval:\n"
+                        + "\n".join(f"- {item}" for item in blocked_actions)
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+            self.queue.fail(task.task_id, error_text)
             self._tasks_failed += 1
             try:
                 if agent is not None:
@@ -536,7 +633,7 @@ class AgentDaemon:
             console.print()
             console.print(
                 f"[bold red]!!! Task failed:[/bold red] [white]{task.task_id}[/white] ({elapsed:.1f}s)")
-            console.print(f"    [red]Error: {str(e)[:200]}[/red]")
+            console.print(f"    [red]Error: {error_text[:200]}[/red]")
             console.print()
 
             # Notify via messaging
@@ -546,7 +643,7 @@ class AgentDaemon:
                 await messenger.notify_task_failed(
                     task_id=task.task_id,
                     description=task.description,
-                    error=str(e),
+                    error=error_text,
                 )
             except Exception:
                 pass

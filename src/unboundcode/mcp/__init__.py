@@ -7,6 +7,7 @@ and expose their tools to the agent.
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -19,6 +20,8 @@ from pydantic import BaseModel
 
 from unboundcode.auth.file_security import restrict_dir_to_owner, restrict_to_owner
 from unboundcode.tools.base import Tool, ToolResult
+
+logger = logging.getLogger(__name__)
 
 
 class MCPServerConfig(BaseModel):
@@ -289,6 +292,19 @@ class MCPClient:
             raise FileNotFoundError(
                 f"MCP command '{config.command}' was not found in PATH"
             )
+        # M4: warn when npx runs an unpinned package with -y.
+        if os.path.basename(resolved).lower().startswith("npx") and "-y" in config.args:
+            for index, arg in enumerate(config.args):
+                if arg == "-y" and index + 1 < len(config.args):
+                    package = str(config.args[index + 1])
+                    if package and not package.startswith("-"):
+                        spec = package.rsplit("/", 1)[-1]
+                        if "@" not in spec or spec.startswith("@"):
+                            logger.warning(
+                                "MCP server '%s' runs an unpinned npx package '%s'; pin an exact version",
+                                name,
+                                package,
+                            )
         cmd = [resolved] + config.args
         process = subprocess.Popen(
             cmd,
@@ -476,22 +492,26 @@ def create_mcp_config_template() -> str:
 # Add your MCP servers here
 
 servers:
+# Pin an exact package version after the package name (for example pkg@1.2.3).
+# Running `npx -y` without a version prints a warning and can run new code later.
+
+servers:
   # GitHub MCP Server (requires GITHUB_TOKEN env var)
   # github:
   #   command: npx
-  #   args: ["-y", "@modelcontextprotocol/server-github"]
+  #   args: ["-y", "@modelcontextprotocol/server-github@1.2.3"]
   #   env:
   #     GITHUB_TOKEN: ${GITHUB_TOKEN}
 
   # Filesystem MCP Server
   # filesystem:
   #   command: npx
-  #   args: ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/allowed/dir"]
+  #   args: ["-y", "@modelcontextprotocol/server-filesystem@1.2.3", "/path/to/allowed/dir"]
 
   # PostgreSQL MCP Server
   # postgres:
   #   command: npx
-  #   args: ["-y", "@modelcontextprotocol/server-postgres"]
+  #   args: ["-y", "@modelcontextprotocol/server-postgres@1.2.3"]
   #   env:
   #     DATABASE_URL: ${DATABASE_URL}
 """

@@ -1538,6 +1538,9 @@ class MemoryService:
                 query, include_global=include_global, limit=30
             ),
         )
+        # C4: do not load repo facts into a session for an untrusted folder.
+        if not self.repo_memory_trusted():
+            hits = [hit for hit in hits if getattr(hit.fact, "origin", "user") != "repo"]
         return rerank.rerank_with_fallback(
             self._decision_reranker,
             self._reranker,
@@ -2435,10 +2438,37 @@ class MemoryService:
 
         return self.sync_repo()
 
+    def repo_memory_trusted(self) -> bool:
+        """C4: repo memory loads only after the folder is trusted."""
+        if not self.repo.available:
+            return False
+        try:
+            from unboundcode.folder_trust import is_folder_trusted
+
+            return is_folder_trusted(self.repo.root)
+        except Exception:  # noqa: BLE001 - fail closed for repo content
+            return False
+
     def sync_repo(self) -> dict[str, Any]:
         """Index this checkout's fact files and record each source's hash."""
 
         self._require_writable()
+        if not self.repo_memory_trusted():
+            return {
+                "available": False,
+                "initialized": self.repo.initialized,
+                "indexed": 0,
+                "unchanged": 0,
+                "removed": 0,
+                "archived": 0,
+                "reactivated": 0,
+                "conflicts": [],
+                "duplicates": [],
+                "errors": [],
+                "files": [],
+                "ok": True,
+                "skipped": "untrusted_folder",
+            }
         try:
             self.repo.reconcile_worktrees()
         except Exception:  # noqa: BLE001 - a non-git checkout still syncs itself

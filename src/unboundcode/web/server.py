@@ -254,6 +254,35 @@ def create_app(*, dev: bool = False, replay_inbox: bool = True) -> FastAPI:
     async def loopback_and_host_guard(request: Request, call_next):
         """Reject DNS-rebinding Host headers before any route runs."""
 
+        # N7: a public tunnel should only reach webhook ingress, never the
+        # loopback dashboard. Forwarding headers on any other path mean a
+        # proxy or tunnel is in front of the server.
+        path = request.url.path
+        webhook_paths = {
+            "/api/messaging/telegram/webhook",
+            "/api/messaging/whatsapp/webhook",
+            "/api/messaging/webhook/incoming",
+        }
+        forwarding_headers = (
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "forwarded",
+            "cf-connecting-ip",
+            "cf-ray",
+            "true-client-ip",
+        )
+        if path not in webhook_paths and any(
+            request.headers.get(name) for name in forwarding_headers
+        ):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": "Proxy access is allowed only on webhook paths",
+                    "code": "FORBIDDEN",
+                },
+            )
+
         raw_host = (request.headers.get("host") or "").strip()
         if raw_host and not host_allowed(raw_host):
             return JSONResponse(

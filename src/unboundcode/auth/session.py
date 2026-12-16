@@ -15,11 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from unboundcode.auth.audit import AuditEvent, AuditEventType, AuditLog
 from unboundcode.auth.capabilities import CapabilitySet
-from unboundcode.auth.file_security import restrict_to_owner
 from unboundcode.auth.policy import SandboxPolicy
 
 
@@ -94,34 +91,12 @@ class SessionManager:
     - Session creation with capability profiles
     - Token-based authentication
     - Session lifecycle management
-    - API key management for web dashboard
     """
 
     def __init__(self, config_dir: Path | None = None):
         self.config_dir = config_dir or (Path.home() / ".unboundcode")
         self._sessions: dict[str, Session] = {}  # token_hash -> session
-        self._api_keys: dict[str, dict[str, Any]] = {}  # key_hash -> metadata
         self.audit = AuditLog()
-        self._load_api_keys()
-
-    def _load_api_keys(self) -> None:
-        """Load API keys from config."""
-        key_file = self.config_dir / "api_keys.yaml"
-        if key_file.exists():
-            with open(key_file) as f:
-                data = yaml.safe_load(f) or {}
-                self._api_keys = data.get("keys", {})
-
-    def _save_api_keys(self) -> None:
-        """Save API keys to config."""
-        key_file = self.config_dir / "api_keys.yaml"
-        key_file.parent.mkdir(parents=True, exist_ok=True)
-
-        with open(key_file, "w") as f:
-            yaml.dump({"keys": self._api_keys}, f)
-
-        # Restrict permissions (secrets file) on POSIX and Windows DACLs.
-        restrict_to_owner(key_file)
 
     def create_session(
         self,
@@ -199,68 +174,6 @@ class SessionManager:
 
         session.touch()
         return session
-
-    def authenticate_api_key(self, api_key: str) -> Session | None:
-        """Authenticate with an API key (for web dashboard / external access).
-
-        API keys are longer-lived than session tokens and can create sessions.
-
-        Args:
-            api_key: The API key.
-
-        Returns:
-            A new Session bound to this API key, or None.
-        """
-        key_hash = hashlib.sha256(api_key.encode()).hexdigest()
-        key_meta = self._api_keys.get(key_hash)
-
-        if not key_meta:
-            return None
-
-        # Create a session for this API key
-        return self.create_session(
-            name=key_meta.get("name", "api"),
-            session_type="api",
-            profile=key_meta.get("profile", "developer"),
-            policy_profile=key_meta.get("policy", "standard"),
-        )
-
-    def create_api_key(
-        self,
-        name: str,
-        profile: str = "developer",
-        policy: str = "standard",
-    ) -> str:
-        """Create a new API key for external access.
-
-        Args:
-            name: Human-readable name for the key.
-            profile: Capability profile for sessions created with this key.
-            policy: Sandbox policy for sessions created with this key.
-
-        Returns:
-            The API key (show once, then store hash only).
-        """
-        api_key = f"uc_{secrets.token_urlsafe(32)}"
-        key_hash = hashlib.sha256(api_key.encode()).hexdigest()
-
-        self._api_keys[key_hash] = {
-            "name": name,
-            "profile": profile,
-            "policy": policy,
-            "created_at": time.time(),
-        }
-
-        self._save_api_keys()
-        return api_key
-
-    def revoke_api_key(self, key_hash: str) -> bool:
-        """Revoke an API key by its hash."""
-        if key_hash in self._api_keys:
-            del self._api_keys[key_hash]
-            self._save_api_keys()
-            return True
-        return False
 
     def get_session(self, session_id: str) -> Session | None:
         """Get a session by ID."""

@@ -38,6 +38,7 @@ from unboundcode.agent.steering import (
     wait_for_queue_quiescence,
 )
 from unboundcode.cli_auto_approve import (
+    ask_resume_auto_approve,
     auto_approve_enabled,
     command_state,
     handle_auto_approve_command,
@@ -1628,6 +1629,10 @@ def _run_chat(
             resume_view.show_resumed_session(console, resumed, clear=False)
             history_partial = resume_view.hidden_message_count(resumed) > 0
 
+    if not headless and not json_output:
+        # H4: a resumed session that had auto-approve on asks once, default No.
+        ask_resume_auto_approve(agent, console)
+
     renderer: Any = None
     if not headless:
         # Show the model's reasoning and each command while the turn runs.
@@ -2172,6 +2177,7 @@ def _run_chat(
                         console.print(
                             f"[green]Switched to session {switched}.[/green]"
                         )
+                    ask_resume_auto_approve(agent, console)
                     restore = getattr(agent, "_restore_isolated_workspace", None)
                     if callable(restore):
                         await restore()

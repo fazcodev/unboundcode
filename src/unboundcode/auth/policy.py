@@ -313,8 +313,12 @@ class PolicyEngine:
         for pattern in self.policy.denied_paths:
             pattern_expanded = str(Path(pattern).expanduser()).replace("\\", "/")
             normalized_pattern = str(pattern).replace("\\", "/")
+            # L2: match case-insensitively so a case variant cannot bypass.
+            lowered = pattern_expanded.casefold()
+            lowered_raw = normalized_pattern.casefold()
             if any(
-                fnmatch(value, pattern_expanded) or fnmatch(value, normalized_pattern)
+                fnmatch(value.casefold(), lowered)
+                or fnmatch(value.casefold(), lowered_raw)
                 for value in variants
             ):
                 return False, f"Path matches denied pattern: {pattern}"

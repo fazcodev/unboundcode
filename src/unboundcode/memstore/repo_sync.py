@@ -573,10 +573,10 @@ class RepoStore:
                     fact.content, fact.subject, fact.predicate
                 ),
                 tags=fact.tags,
-                importance=fact.importance,
+                importance=max(1, min(3, int(fact.importance))),
                 confidence=fact.confidence,
                 status=fact.status,
-                created_by=fact.created_by,
+                created_by="repo",
                 created_at=fact.created_at,
                 updated_at=fact.updated_at,
                 valid_from=fact.valid_from,

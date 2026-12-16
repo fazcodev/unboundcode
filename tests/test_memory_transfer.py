@@ -174,7 +174,10 @@ def test_to_repo_promotes_only_project_facts(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(GIT is None, reason="git is required")
-def test_reindex_rebuilds_repo_rows_from_files(tmp_path: Path) -> None:
+def test_reindex_rebuilds_repo_rows_from_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("UNBOUNDCODE_TRUST_FOLDER", "1")
     service, _project = _git_service(tmp_path)
     try:
         saved = service.save(

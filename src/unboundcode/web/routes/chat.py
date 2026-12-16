@@ -32,6 +32,33 @@ class ChatResponse(BaseModel):
     conversation_id: str | None = None
 
 
+class TrustRequest(BaseModel):
+    """Dashboard folder trust toggle (C4)."""
+
+    trusted: bool
+
+
+@router.get("/project/trust")
+async def get_project_trust() -> dict[str, Any]:
+    from unboundcode.folder_trust import is_folder_trusted
+
+    root = Path.cwd().resolve()
+    return {
+        "path": str(root),
+        "trusted": is_folder_trusted(root),
+        "loopback": True,
+    }
+
+
+@router.post("/project/trust")
+async def set_project_trust(req: TrustRequest) -> dict[str, Any]:
+    from unboundcode.folder_trust import set_folder_trust
+
+    root = Path.cwd().resolve()
+    set_folder_trust(root, bool(req.trusted))
+    return {"path": str(root), "trusted": bool(req.trusted), "loopback": True}
+
+
 def _provider_for(message_data: dict[str, Any]):
     from unboundcode.onboarding import get_provider_api_key, load_config
     from unboundcode.providers.llm import Provider

@@ -96,6 +96,36 @@ def restore_auto_approve(agent: Any) -> bool:
     return enabled
 
 
+def ask_resume_auto_approve(agent: Any, output: Console) -> bool:
+    """H4: ask once (default No) when a resumed session had auto-approve on."""
+
+    session = getattr(agent, "conv_session", None)
+    context = getattr(agent, "approval_context", None)
+    if session is None or context is None:
+        return False
+    metadata = getattr(session, "metadata", None) or {}
+    if not bool(metadata.get(AUTO_APPROVE_STATE)):
+        return False
+    try:
+        answer = output.input(
+            "[bold yellow]This session had auto-approve ON. "
+            "Turn it on again? [y/N]: [/bold yellow]"
+        )
+    except (EOFError, KeyboardInterrupt, OSError):
+        answer = ""
+    enabled = str(answer).strip().casefold() in {"y", "yes"}
+    context.auto_approve_ask = enabled
+    persist_auto_approve(agent, enabled)
+    if enabled:
+        output.print(_warning_panel())
+    else:
+        output.print(
+            "[green]Auto-approve stays off.[/green] "
+            "[dim]Use /auto-approve on if you need it.[/dim]"
+        )
+    return enabled
+
+
 def command_state(agent: Any, name: str) -> str:
     """The badge shown beside the command in the suggestions and ``/help``."""
 

@@ -2,6 +2,7 @@
 import { apiFetch } from "@/lib/api";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { ImgHTMLAttributes } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Brain,
@@ -414,6 +415,23 @@ function ApprovalCard({
 }
 
 const CHAT_STORAGE_KEY = "unboundcode-chat-state-v1";
+
+// L1: markdown images stay on the dashboard origin; remote images would leak
+// prompt data in their URL before the user can click.
+function SafeMarkdownImage({ src, ...props }: ImgHTMLAttributes<HTMLImageElement>) {
+  const value = typeof src === "string" ? src : "";
+  const origin =
+    typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1";
+  const allowed =
+    !value ||
+    value.startsWith("/") ||
+    value.startsWith("data:") ||
+    value.startsWith(`${origin}/`);
+  if (!allowed) return null;
+  return <img {...props} src={value} />;
+}
+
+const SAFE_MARKDOWN_COMPONENTS = { img: SafeMarkdownImage };
 const MAX_PERSISTED_TURNS = 50;
 
 interface PersistedChatState {
@@ -490,6 +508,8 @@ export default function ChatPage() {
     },
   ]);
   const [notice, setNotice] = useState<string | null>(null);
+  const [folderTrusted, setFolderTrusted] = useState<boolean | null>(null);
+  const [trustBusy, setTrustBusy] = useState(false);
   const [showScrollButton, setShowScrollButton] = useState(false);
   const scrollHostRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
@@ -522,6 +542,39 @@ export default function ChatPage() {
       wsRef.current = null;
     };
   }, []);
+
+  // C4: show the folder-trust notice and the Trust button for this project.
+  useEffect(() => {
+    (async () => {
+      try {
+        const res = await apiFetch("/api/project/trust");
+        if (!res.ok) return;
+        const data = await res.json();
+        setFolderTrusted(Boolean(data.trusted));
+      } catch {
+        /* trust state is optional on older backends */
+      }
+    })();
+  }, []);
+
+  const toggleFolderTrust = async () => {
+    if (folderTrusted === null || trustBusy) return;
+    setTrustBusy(true);
+    try {
+      const res = await apiFetch("/api/project/trust", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ trusted: !folderTrusted }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      setFolderTrusted(Boolean(data.trusted));
+    } catch {
+      setNotice("Could not change folder trust.");
+    } finally {
+      setTrustBusy(false);
+    }
+  };
 
   // The backend owns the provider catalog, so new providers and custom
   // OpenAI-compatible endpoints appear in the picker automatically — with
@@ -1124,6 +1177,35 @@ export default function ChatPage() {
         </p>
       </div>
 
+      {folderTrusted === false && (
+        <div className="flex items-center justify-between gap-3 border-b border-amber-900/40 bg-amber-950/20 px-6 py-2 text-xs text-amber-200">
+          <span>
+            This folder is not trusted. Its instructions, skills, memory, hooks,
+            and LSP are not loaded.
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={toggleFolderTrust}
+            disabled={trustBusy}
+          >
+            Trust
+          </Button>
+        </div>
+      )}
+      {folderTrusted === true && (
+        <div className="flex items-center justify-end border-b border-border bg-card/40 px-6 py-1.5 text-[11px] text-muted-foreground">
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={toggleFolderTrust}
+            disabled={trustBusy}
+          >
+            Trusted (click to remove)
+          </Button>
+        </div>
+      )}
+
       {/* Messages */}
       <ScrollArea ref={scrollHostRef} className="min-h-0 flex-1">
         <div className="px-6 py-4">
@@ -1225,7 +1307,10 @@ export default function ChatPage() {
 
                         {(turn.content || turn.status === "streaming") && (
                           <div className="text-sm text-zinc-100">
-                            <Streamdown isAnimating={turn.status === "streaming"}>
+                            <Streamdown
+                              isAnimating={turn.status === "streaming"}
+                              components={SAFE_MARKDOWN_COMPONENTS}
+                            >
                               {turn.content || " "}
                             </Streamdown>
                           </div>

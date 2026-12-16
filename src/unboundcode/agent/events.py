@@ -518,6 +518,17 @@ class AgentEvents:
                 prompter=attachment_prompter(),
                 session_id=self.conversation_id,
             )
+        external_prompter = getattr(self, "external_prompter", None)
+        if callable(external_prompter):
+            # C2: daemon messaging tasks can route ASK to the paired chat.
+            return await asyncio.to_thread(
+                self.permission_gate.authorize,
+                tool,
+                call.arguments,
+                self.approval_context,
+                prompter=external_prompter,
+                session_id=self.conversation_id,
+            )
         if self._event_handler is not None and not getattr(self, "interactive", False):
             # The gate is synchronous, so authorize off the loop and let the
             # prompter wait for an approval event from the UI.

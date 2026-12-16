@@ -16,6 +16,7 @@ import os
 import re
 import secrets
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -57,10 +58,34 @@ def _load_nonces() -> dict[str, float]:
 def _save_nonces(nonces: dict[str, float]) -> None:
     _nonce_path.parent.mkdir(parents=True, exist_ok=True)
     restrict_dir_to_owner(_nonce_path.parent)
-    temporary = _nonce_path.with_suffix(".tmp")
+    temporary = _nonce_path.with_suffix(f".{os.getpid()}.tmp")
     temporary.write_text(json.dumps(nonces), encoding="utf-8")
     restrict_to_owner(temporary)
     os.replace(temporary, _nonce_path)
+
+
+@contextmanager
+def _nonce_lock():
+    """M6: serialize nonce read-modify-write across processes."""
+
+    from unboundcode.service import worker_lock
+
+    lock_path = _nonce_path.with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    restrict_dir_to_owner(lock_path.parent)
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    deadline = time.monotonic() + 5.0
+    try:
+        while not worker_lock._try_os_lock(descriptor):  # noqa: SLF001
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Timed out waiting for the nonce lock")
+            time.sleep(0.01)
+        try:
+            yield
+        finally:
+            worker_lock._release_os_lock(descriptor)  # noqa: SLF001
+    finally:
+        os.close(descriptor)
 
 
 def mint_bootstrap_nonce() -> str:
@@ -68,9 +93,10 @@ def mint_bootstrap_nonce() -> str:
 
     nonce = secrets.token_urlsafe(32)
     digest = hashlib.sha256(nonce.encode()).hexdigest()
-    nonces = _load_nonces()
-    nonces[digest] = time.time() + _NONCE_TTL_SECONDS
-    _save_nonces(nonces)
+    with _nonce_lock():
+        nonces = _load_nonces()
+        nonces[digest] = time.time() + _NONCE_TTL_SECONDS
+        _save_nonces(nonces)
     return nonce
 
 
@@ -78,9 +104,10 @@ def consume_bootstrap_nonce(nonce: str) -> Session | None:
     if not nonce:
         return None
     digest = hashlib.sha256(nonce.encode()).hexdigest()
-    nonces = _load_nonces()
-    expires = nonces.pop(digest, None)
-    _save_nonces(nonces)
+    with _nonce_lock():
+        nonces = _load_nonces()
+        expires = nonces.pop(digest, None)
+        _save_nonces(nonces)
     if expires is None or expires < time.time():
         return None
     from unboundcode.config import get_settings

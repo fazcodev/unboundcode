@@ -103,6 +103,10 @@ def kill_tree(pid: int) -> None:
 
 
 def _resolve(raw: str, cwd: str | Path, policy: dict[str, Any]) -> Path:
+    # L3: resolution uses realpath (symlinks and junctions) then opens by path.
+    # A concurrent same-user process could swap a symlink between those steps;
+    # that attacker already runs code as this user, so this race is documented,
+    # not treated as a boundary.
     path = Path(os.path.expanduser(str(raw)))
     if not path.is_absolute():
         path = Path(cwd) / path
@@ -1316,6 +1320,11 @@ async def shell(
     if not working.is_dir():
         raise ToolOpError("NOT_A_DIR", f"Working directory not found: {working}")
 
+    # C1: wrap the shell in the OS filesystem sandbox when available.
+    from unboundcode.sandbox import wrap_shell_command
+
+    shell_command, sandbox_warning = wrap_shell_command(command, working)
+
     from unboundcode.provider_env import (
         is_secret_env_name,
         removed_secret_names,
@@ -1381,7 +1390,7 @@ async def shell(
                 str(log_path),
                 str(log_cap),
                 str(working),
-                command,
+                shell_command,
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -1396,6 +1405,8 @@ async def shell(
         except OSError:
             pass
         output = f"Background process started (PID: {process.pid}). Log: {log_path}"
+        if sandbox_warning:
+            output = f"{sandbox_warning}\n{output}"
         hint = _env_hint(None)
         if hint:
             output += f"\n\n{hint}"
@@ -1441,7 +1452,7 @@ async def shell(
     if os.name != "nt":
         kwargs["start_new_session"] = True
     process = await asyncio.create_subprocess_shell(
-        command,
+        shell_command,
         cwd=str(working),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
@@ -1490,6 +1501,8 @@ async def shell(
     output, dropped = limits.truncate_bytes(combined, combined_cap)
     truncated = dropped > 0 or stdout_dropped or stderr_dropped
     output = output.rstrip() or "(No output)"
+    if sandbox_warning:
+        output = f"{sandbox_warning}\n{output}"
     hint = _env_hint(None if timed_out else process.returncode)
     if hint:
         output = f"{output}\n\n{hint}"
@@ -1697,6 +1710,29 @@ def _trash_name(path: Path) -> str:
     return f"{stamp}-{path.name}-{uuid.uuid4().hex[:8]}"
 
 
+def _purge_old_trash(trash: Path, *, max_age_days: int = 30) -> int:
+    """L4: remove trash entries older than max_age_days."""
+
+    cutoff = time.time() - max_age_days * 86400
+    removed = 0
+    try:
+        entries = list(trash.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            if entry.stat().st_mtime >= cutoff:
+                continue
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def delete_file(
     args: dict[str, Any], *, cwd: str | Path, caps: dict[str, Any], policy: dict[str, Any]
 ) -> tuple[str, dict[str, Any]]:
@@ -1734,6 +1770,7 @@ def delete_file(
 
     trash = _trash_dir()
     trash.mkdir(parents=True, exist_ok=True)
+    purged = _purge_old_trash(trash)
     destination = trash / _trash_name(path)
     try:
         shutil.move(str(path), str(destination))
@@ -1741,6 +1778,8 @@ def delete_file(
         raise ToolOpError("DELETE_FAILED", f"Could not delete {raw}: {error}") from error
 
     output = f"Moved {path} to trash: {destination}"
+    if purged:
+        output += f"\nPurged {purged} old trash item(s) older than 30 days."
     return output, {
         "bytes": len(output.encode("utf-8")),
         "lines": len(_split_inclusive_newline(output)),

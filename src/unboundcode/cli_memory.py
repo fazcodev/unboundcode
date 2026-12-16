@@ -2057,12 +2057,22 @@ def import_(
             else:
                 console.print(f"[red]{message}[/red]")
             raise typer.Exit(1)
-        if not typer.confirm(f"Import facts from {chosen}?"):
-            raise typer.Exit(1)
     service = _service(project or None)
     try:
         try:
+            if write and not yes:
+                # N12: show the total and global fact count before writing.
+                preview = import_path(service, chosen, dry_run=True)
+                global_count = int(preview.get("global_facts", 0))
+                if not typer.confirm(
+                    f"Import {preview.get('imported', 0)} facts "
+                    f"({global_count} global facts are shared across every session) "
+                    f"from {chosen}?"
+                ):
+                    raise typer.Exit(1)
             report = import_path(service, chosen, dry_run=not write)
+        except typer.Exit:
+            raise
         except Exception as error:
             _exit_error(error, json_output=json_output)
     finally:
@@ -2083,7 +2093,8 @@ def import_(
     prefix = "Would import" if report["dry_run"] else "Imported"
     console.print(
         f"{prefix} {report['imported']} facts "
-        f"({report['skipped']} skipped), {report['links']} links."
+        f"({report['skipped']} skipped, {report.get('global_facts', 0)} global), "
+        f"{report['links']} links."
     )
     for error in report["errors"]:
         location = error.get("line") or error.get("uid", "?")
