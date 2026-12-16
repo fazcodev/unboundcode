@@ -432,6 +432,7 @@ class IncomingMessage:
     raw: dict = field(default_factory=dict)  # original payload
     reply_to: str | None = None  # message ID being replied to
     message_id: str | None = None
+    chat_type: str = ""    # Telegram: private, group, supergroup, channel
 
 
 @dataclass
@@ -659,6 +660,7 @@ The bot will automatically:
             timestamp=message.get("date", time.time()),
             raw=payload,
             message_id=str(message.get("message_id", "")),
+            chat_type=str(chat.get("type", "") or ""),
         )
 
     # ── Long-Polling Mode ──────────────────────────
@@ -878,6 +880,7 @@ The bot will automatically:
             chat = callback.get("message", {}).get("chat", {})
             chat_id = str(chat.get("id", ""))
             sender = callback.get("from", {})
+            chat_type = str(chat.get("type", "") or "")
 
             # Answer the callback to remove "loading" animation
             await self._api_call("answerCallbackQuery", {
@@ -1143,7 +1146,9 @@ No Twilio, no business account, no monthly fees."""
 
     async def handle_webhook(self, payload: dict) -> IncomingMessage | None:
         """Parse a Green API webhook/notification."""
-        # Green API notification format
+        # H5: ignore outgoing/state notifications; only user messages are input.
+        if str(payload.get("typeWebhook", "") or "") != "incomingMessageReceived":
+            return None
         body = payload.get("body", {})
         msg_data = body.get("messageData", {})
 
@@ -1154,11 +1159,12 @@ No Twilio, no business account, no monthly fees."""
 
         text = msg_data.get("textMessageData", {}).get("textMessage", "")
         sender_data = body.get("senderData", {})
-        chat_id = sender_data.get("chatId", "")
-        sender_name = sender_data.get(
-            "senderName", sender_data.get("sender", ""))
+        chat_id = str(sender_data.get("chatId", "") or "")
+        sender_id = str(sender_data.get("sender", "") or "")
+        sender_name = sender_data.get("senderName", sender_id)
 
-        if not text:
+        # H5: the sender must be this private chat; bot replies never parse.
+        if not text or not sender_id or sender_id != chat_id:
             return None
 
         # Audit finding 8: pairing registers a *chat*, so a group chat would
@@ -1171,7 +1177,7 @@ No Twilio, no business account, no monthly fees."""
         return IncomingMessage(
             platform=Platform.WHATSAPP,
             chat_id=chat_id,
-            sender_id=sender_data.get("sender", chat_id),
+            sender_id=sender_id,
             sender_name=sender_name,
             text=text,
             raw=payload,
@@ -1429,6 +1435,9 @@ class Messenger:
         }
         # primary owner per platform
         self._owner_chat_ids: dict[Platform, str] = {}
+        # H5: per-chat allowed sender ids (group chats) and the pairer.
+        self._allowed_senders: dict[str, set[str]] = {}
+        self._chat_pairers: dict[str, str] = {}
         # The transport actually selected by setup. A configured bot token does
         # not imply webhooks; polling remains the local default.
         self._transports: dict[Platform, str] = {}
@@ -1561,6 +1570,8 @@ class Messenger:
         if not self._config_path.exists():
             self._registered_chats = {platform: set() for platform in Platform}
             self._owner_chat_ids = {}
+            self._allowed_senders = {}
+            self._chat_pairers = {}
             return
         try:
             data = json.loads(self._config_path.read_text(encoding="utf-8"))
@@ -1584,6 +1595,18 @@ class Messenger:
                 continue
         self._registered_chats = registered
         self._owner_chat_ids = owners
+        allowed: dict[str, set[str]] = {}
+        raw_allowed = data.get("allowed_senders") or {}
+        if isinstance(raw_allowed, dict):
+            for key, values in raw_allowed.items():
+                if isinstance(values, list):
+                    allowed[str(key)] = {str(value) for value in values}
+        pairers: dict[str, str] = {}
+        raw_pairers = data.get("pairers") or {}
+        if isinstance(raw_pairers, dict):
+            pairers = {str(k): str(v) for k, v in raw_pairers.items()}
+        self._allowed_senders = allowed
+        self._chat_pairers = pairers
         # Pairing remains the only way to add a chat, even if a legacy file
         # still says auto_register was true.
         self._auto_register = False
@@ -1631,6 +1654,10 @@ class Messenger:
             "owner_chats": {
                 p.value: cid for p, cid in self._owner_chat_ids.items()
             },
+            "allowed_senders": {
+                key: sorted(values) for key, values in self._allowed_senders.items()
+            },
+            "pairers": dict(self._chat_pairers),
             "settings": {
                 "auto_register": self._auto_register,
                 "heartbeat_interval": self._heartbeat_interval,
@@ -1766,6 +1793,9 @@ class Messenger:
         """Stop sending notifications to a chat."""
         # Audit finding 9: reload first, same reason as register_chat.
         self._reload_authorization()
+        key = f"{platform.value}:{chat_id}"
+        self._allowed_senders.pop(key, None)
+        self._chat_pairers.pop(key, None)
         self._registered_chats[platform].discard(chat_id)
         if self._owner_chat_ids.get(platform) == chat_id:
             self._owner_chat_ids.pop(platform, None)
@@ -1794,17 +1824,56 @@ class Messenger:
         limit = int(get_settings().messaging.max_paired_chats)
         return chat_id not in registered and len(registered) >= limit
 
-    def pair(self, platform: Platform, chat_id: str, code: str) -> bool:
+    def allowed_senders(self, platform: Platform, chat_id: str) -> set[str]:
+        self._reload_authorization()
+        return set(self._allowed_senders.get(f"{platform.value}:{chat_id}", set()))
+
+    def add_allowed_sender(self, platform: Platform, chat_id: str, user_id: str) -> None:
+        self._reload_authorization()
+        key = f"{platform.value}:{chat_id}"
+        self._allowed_senders.setdefault(key, set()).add(str(user_id))
+        self._save_config()
+
+    def remove_allowed_sender(self, platform: Platform, chat_id: str, user_id: str) -> bool:
+        self._reload_authorization()
+        key = f"{platform.value}:{chat_id}"
+        allowed = self._allowed_senders.get(key, set())
+        changed = str(user_id) in allowed
+        allowed.discard(str(user_id))
+        if changed:
+            self._save_config()
+        return changed
+
+    def pair(
+        self,
+        platform: Platform,
+        chat_id: str,
+        code: str,
+        *,
+        sender_id: str = "",
+        chat_type: str = "",
+    ) -> bool:
         """Consume a pairing code and register the chat.
 
         The first paired chat on a platform becomes its primary owner.
         """
 
+        is_group = chat_type in ("group", "supergroup") or (
+            platform == Platform.TELEGRAM and str(chat_id).startswith("-")
+        )
+        if sender_id and not is_group and sender_id != chat_id:
+            return False
         if self.pairing_full(platform, chat_id):
             return False
         if not consume_pair_code(code):
             return False
         self.register_chat(platform, chat_id)
+        if sender_id and is_group:
+            self._reload_authorization()
+            key = f"{platform.value}:{chat_id}"
+            self._allowed_senders.setdefault(key, set()).add(str(sender_id))
+            self._chat_pairers[key] = str(sender_id)
+            self._save_config()
         try:
             from unboundcode.auth.audit import AuditEvent, AuditEventType, AuditLog
 
@@ -1998,6 +2067,10 @@ class Messenger:
         chat_id: str | None = None,
     ) -> bool:
         """Send a message. If no platform/chat_id, broadcasts to all registered chats."""
+        from unboundcode.memstore.secrets import redact
+
+        # M8/H6: one choke point redacts every outbound message.
+        text = redact(text)
         if platform and chat_id:
             adapter = self.adapters.get(platform)
             if not adapter or not adapter.is_configured():
@@ -2342,10 +2415,38 @@ class Messenger:
                     "Send /stop from a chat you no longer use to free a slot, "
                     "then send /pair again."
                 )
-            if code and self.pair(msg.platform, msg.chat_id, code):
+            if code and self.pair(
+                msg.platform,
+                msg.chat_id,
+                code,
+                sender_id=msg.sender_id,
+                chat_type=msg.chat_type,
+            ):
+                # H5: tell the existing owner about the new pairing.
+                owner = self._owner_chat_ids.get(msg.platform)
+                if owner and owner != msg.chat_id:
+                    try:
+                        await self.send(
+                            f"🔔 New chat paired: {msg.chat_id} ({msg.sender_name or 'unknown'})",
+                            platform=msg.platform,
+                            chat_id=owner,
+                        )
+                    except Exception:
+                        pass
+                is_group_pair = msg.chat_type in ("group", "supergroup") or (
+                    msg.platform == Platform.TELEGRAM
+                    and str(msg.chat_id).startswith("-")
+                )
+                extra = (
+                    "\n\nYou are this group's pairer. Add trusted members with "
+                    "`/allow-user <user id>`."
+                    if is_group_pair
+                    else ""
+                )
                 return (
                     "✅ *Paired.* This chat can now use UnboundCode.\n\n"
                     "Send /help for commands, or /task <desc> to submit work."
+                    + extra
                 )
             return (
                 "⛔ Pairing failed. The code is wrong, expired, or already used.\n"
@@ -2358,6 +2459,38 @@ class Messenger:
                 "Run `unboundcode messaging pair` on the machine hosting the agent, "
                 "then send `/pair <code>` here."
             )
+
+        # H5: group chats accept only listed senders; private chats require
+        # sender == chat on Telegram and WhatsApp.
+        is_group = msg.chat_type in ("group", "supergroup") or (
+            msg.platform == Platform.TELEGRAM and str(msg.chat_id).startswith("-")
+        )
+        if is_group:
+            if msg.sender_id not in self.allowed_senders(msg.platform, msg.chat_id):
+                return "⛔ You are not an allowed member of this group chat."
+        elif msg.platform in (Platform.TELEGRAM, Platform.WHATSAPP):
+            if msg.sender_id and msg.chat_id and msg.sender_id != msg.chat_id:
+                return "⛔ Sender does not match this private chat."
+
+        if text.startswith("/allow-user") or text.startswith("/unallow-user"):
+            if not is_group:
+                return "This command is only for group chats."
+            key = f"{msg.platform.value}:{msg.chat_id}"
+            if self._chat_pairers.get(key) != msg.sender_id:
+                return "⛔ Only the person who paired this group can change allowed users."
+            parts = text.split()
+            if len(parts) != 2 or not parts[1].lstrip("-").isdigit():
+                return "Usage: `/allow-user <user id>` or `/unallow-user <user id>`"
+            target = parts[1]
+            if text.startswith("/unallow-user"):
+                changed = self.remove_allowed_sender(msg.platform, msg.chat_id, target)
+                return (
+                    f"✅ Removed user `{target}` from this group."
+                    if changed
+                    else f"User `{target}` was not in the allowed list."
+                )
+            self.add_allowed_sender(msg.platform, msg.chat_id, target)
+            return f"✅ User `{target}` can now use this group chat."
 
         # ── Built-in commands ───────────────────────
 

@@ -37,36 +37,28 @@ import yaml
 _TRUST_ENV_VAR = "UNBOUNDCODE_TRUST_PROJECT_HOOKS"
 
 
-def _trust_path() -> Path:
-    return Path.home() / ".unboundcode" / "hook_trust.json"
+def hooks_fingerprint(
+    hooks: list[dict[str, Any]], project_path: str | Path | None = None
+) -> str:
+    """Hash hook definitions plus the bytes of each script hook (H3)."""
 
-
-def _read_trust() -> dict[str, str]:
-    try:
-        data = json.loads(_trust_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    return {str(k): str(v) for k, v in data.items()}
-
-
-def _write_trust(values: dict[str, str]) -> None:
-    from unboundcode.auth.file_security import restrict_dir_to_owner, restrict_to_owner
-
-    path = _trust_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    restrict_dir_to_owner(path.parent)
-    temporary = path.with_name(f"{path.name}.tmp")
-    temporary.write_text(json.dumps(values, sort_keys=True), encoding="utf-8")
-    restrict_to_owner(temporary)
-    os.replace(temporary, path)
-
-
-def hooks_fingerprint(hooks: list[dict[str, Any]]) -> str:
-    """Hash the exact hook definitions a trust decision approves."""
-
-    body = json.dumps(hooks, sort_keys=True, default=str)
+    root = Path(project_path).resolve() if project_path is not None else None
+    enriched: list[Any] = []
+    for hook in hooks:
+        item = dict(hook)
+        script = item.get("script")
+        if root is not None and isinstance(script, str) and script:
+            candidate = (root / script).resolve()
+            try:
+                candidate.relative_to(root)
+                if candidate.is_file():
+                    item["__script_sha256"] = hashlib.sha256(
+                        candidate.read_bytes()
+                    ).hexdigest()
+            except (OSError, ValueError):
+                pass
+        enriched.append(item)
+    body = json.dumps(enriched, sort_keys=True, default=str)
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
@@ -77,25 +69,25 @@ def _project_key(project_path: Path) -> str:
 def is_project_trusted(project_path: Path, fingerprint: str) -> bool:
     """True when the person trusted this project for these exact hooks."""
 
-    if os.environ.get(_TRUST_ENV_VAR) == "1":
-        return True
-    return _read_trust().get(_project_key(project_path)) == fingerprint
+    from unboundcode.folder_trust import is_hook_trusted
+
+    return is_hook_trusted(project_path, fingerprint)
 
 
 def trust_project(project_path: Path, fingerprint: str) -> None:
     """Record trust for a project and hook fingerprint."""
 
-    values = _read_trust()
-    values[_project_key(project_path)] = fingerprint
-    _write_trust(values)
+    from unboundcode.folder_trust import set_hook_trust
+
+    set_hook_trust(project_path, fingerprint)
 
 
 def forget_project_trust(project_path: Path) -> None:
     """Drop a project's trust entry."""
 
-    values = _read_trust()
-    if values.pop(_project_key(project_path), None) is not None:
-        _write_trust(values)
+    from unboundcode.folder_trust import forget_project_trust as _forget
+
+    _forget(project_path)
 
 
 @dataclass
@@ -142,7 +134,7 @@ class HooksEngine:
         self._hooks: list[Hook] = []
         self._raw_hooks: list[dict[str, Any]] = []
         self._load_hooks()
-        self.fingerprint = hooks_fingerprint(self._raw_hooks)
+        self.fingerprint = hooks_fingerprint(self._raw_hooks, self.project_path)
         self.trusted = is_project_trusted(self.project_path, self.fingerprint)
 
     def _load_hooks(self) -> None:

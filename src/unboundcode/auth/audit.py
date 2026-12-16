@@ -144,6 +144,20 @@ def create_audit_log(settings: Any, *, enabled: bool | None = None) -> "AuditLog
         return None
 
 
+def _redact_audit_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    from unboundcode.memstore.secrets import redact
+
+    return redact(str(value))
+
+
+def _redact_audit_json(data: Any) -> str:
+    from unboundcode.memstore.secrets import redact
+
+    return redact(json.dumps(data, default=str))
+
+
 class AuditLog:
     """Persistent audit log for agent actions.
 
@@ -159,6 +173,12 @@ class AuditLog:
         # In-memory buffer for batch writing
         self._buffer: list[AuditEvent] = []
         self._buffer_size = 50
+        try:
+            import atexit
+
+            atexit.register(self.flush)
+        except Exception:
+            pass
 
     def _init_db(self) -> None:
         """Initialize the audit database."""
@@ -238,9 +258,9 @@ class AuditLog:
                     event.agent_id,
                     event.tool_name,
                     event.capability,
-                    json.dumps(event.data),
+                    _redact_audit_json(event.data),
                     event.success,
-                    event.error_message,
+                    _redact_audit_text(event.error_message),
                     event.risk_level,
                 ),
             )
@@ -267,9 +287,9 @@ class AuditLog:
                 event.agent_id,
                 event.tool_name,
                 event.capability,
-                json.dumps(event.data),
+                _redact_audit_json(event.data),
                 event.success,
-                event.error_message,
+                _redact_audit_text(event.error_message),
                 event.risk_level,
             ),
         )

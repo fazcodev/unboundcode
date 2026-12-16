@@ -59,6 +59,14 @@ async def run_skill(name: str, request: RunSkillRequest = None):
     from unboundcode.skills import SkillsEngine
     from unboundcode.agent import AgentLoop
     from unboundcode.onboarding import ensure_configured, get_provider_api_key
+    from unboundcode.folder_trust import is_folder_trusted
+
+    # C2 step 4: dashboard skill runs require a trusted folder.
+    if not is_folder_trusted(Path.cwd()):
+        raise HTTPException(
+            status_code=403,
+            detail="Trust this folder before running skills from the dashboard",
+        )
 
     engine = SkillsEngine()
     skill = engine.get_skill(name)

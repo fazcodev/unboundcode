@@ -17,6 +17,7 @@ Design decisions (from OpenClaw learnings):
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from collections.abc import Iterable
@@ -110,10 +111,17 @@ class SessionKey:
         - "agent:main:abc123" -> full format
         - "abc123" -> shorthand, defaults agent_id to "main"
         """
-        parts = key.split(":")
+        parts = str(key).split(":")
         if len(parts) == 3 and parts[0] == "agent":
-            return cls(agent_id=parts[1], session_id=parts[2])
-        return cls(agent_id="main", session_id=key)
+            agent_id, session_id = parts[1], parts[2]
+        else:
+            agent_id, session_id = "main", str(key)
+        # N10: ids may not contain path separators or traversal characters.
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", agent_id) or not re.fullmatch(
+            r"[A-Za-z0-9_-]+", session_id
+        ):
+            raise ValueError("Invalid session id")
+        return cls(agent_id=agent_id, session_id=session_id)
 
     def __str__(self) -> str:
         return f"agent:{self.agent_id}:{self.session_id}"
@@ -420,9 +428,14 @@ class SessionStore:
         if session is None:
             session = self.load(key)
 
-        # Append to JSONL
+        # Append to JSONL (H6: redact stored content).
+        from unboundcode.memstore.secrets import redact
+
+        payload = message.to_dict()
+        if isinstance(payload.get("content"), str):
+            payload["content"] = redact(payload["content"])
         with open(path, "a") as f:
-            f.write(json.dumps(message.to_dict()) + "\n")
+            f.write(json.dumps(payload) + "\n")
 
         # Update in-memory cache
         if session is not None:

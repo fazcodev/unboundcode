@@ -484,6 +484,13 @@ class ServiceConfig(BaseModel):
         return value
 
 
+class DaemonConfig(BaseModel):
+    """Autonomous daemon safety settings (C2)."""
+
+    watch_task_files: bool = False
+    auto_approve_sources: list[str] = Field(default_factory=list)
+
+
 class Settings(BaseSettings):
     """Main settings for UnboundCode."""
 
@@ -516,6 +523,7 @@ class Settings(BaseSettings):
     worktree: WorktreeConfig = Field(default_factory=WorktreeConfig)
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
     service: ServiceConfig = Field(default_factory=ServiceConfig)
+    daemon: DaemonConfig = Field(default_factory=DaemonConfig)
 
     # Paths
     config_dir: Path = Field(default_factory=lambda: Path.home() / ".unboundcode")
@@ -534,7 +542,32 @@ def load_config() -> Settings:
     if config_path.exists():
         with open(config_path) as f:
             config_data = yaml.safe_load(f) or {}
-        return Settings(**config_data)
+        migrated = False
+        providers = config_data.get("providers")
+        if isinstance(providers, dict):
+            from unboundcode.onboarding import get_credentials_path, save_credential
+
+            for name, entry in list(providers.items()):
+                if not isinstance(entry, dict) or not entry.get("api_key"):
+                    continue
+                try:
+                    save_credential(str(name), str(entry["api_key"]))
+                except Exception as error:  # noqa: BLE001 - keep the key in memory
+                    print(f"Could not move the {name} API key out of config.yaml: {error}")
+                    continue
+                entry.pop("api_key", None)
+                migrated = True
+                print(
+                    f"Moved the {name} API key from config.yaml to "
+                    f"{get_credentials_path()}."
+                )
+        settings = Settings(**config_data)
+        if migrated:
+            try:
+                save_config(settings)
+            except Exception:  # noqa: BLE001 - migration still works in memory
+                pass
+        return settings
 
     return Settings()
 
@@ -556,6 +589,11 @@ def save_config(settings: Settings, path: Path | None = None) -> None:
     # yaml.dump tagged as !!python/object/apply, producing a config file
     # safe_load could not read back whenever config_dir was non-default.
     config_data = settings.model_dump(mode="json", exclude_defaults=True)
+    providers = config_data.get("providers")
+    if isinstance(providers, dict):
+        for entry in providers.values():
+            if isinstance(entry, dict):
+                entry.pop("api_key", None)
 
     temporary = config_path.with_name(f"{config_path.name}.tmp")
     with open(temporary, "w") as f:

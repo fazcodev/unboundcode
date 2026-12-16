@@ -60,10 +60,28 @@ class SandboxPolicy:
         # UnboundCode's own credential stores (provider keys, auth blobs,
         # MCP confirmations, hook trust). The agent must never read these
         # back through a file tool; the app itself accesses them directly.
+        "~/.unboundcode",
+        "~/.unboundcode/**",
         "~/.unboundcode/auth/*",
         "~/.unboundcode/mcp_confirmations.json",
         "~/.unboundcode/hook_trust.json",
         "**/credentials*",
+        "**/.credentials",
+        "**/.git-credentials",
+        "~/.npmrc",
+        "~/.pypirc",
+        "~/.netrc",
+        "~/.azure",
+        "~/.azure/**",
+        "~/.config/gcloud",
+        "~/.config/gcloud/**",
+        "~/.config/google-chrome",
+        "~/.config/google-chrome/**",
+        "~/.config/chromium",
+        "~/.config/chromium/**",
+        "~/.mozilla/firefox",
+        "~/.mozilla/firefox/**",
+        "**/application_default_credentials.json",
         "**/.env",
         "**/.env.*",
         "**/secret*",
@@ -279,13 +297,26 @@ class PolicyEngine:
         candidate = Path(path).expanduser()
         if not candidate.is_absolute() and self.base_path is not None:
             candidate = self.base_path / candidate
-        expanded = str(candidate.resolve()).replace("\\", "/")
+        resolved = candidate.resolve()
+        expanded = str(resolved).replace("\\", "/")
         raw = str(path).replace("\\", "/")
+        # N11: check the path and every ancestor, so a protected folder cannot
+        # be renamed and read under a new name.
+        variants = [expanded, raw]
+        parent = resolved
+        for _ in range(64):
+            if parent.parent == parent:
+                break
+            parent = parent.parent
+            variants.append(str(parent).replace("\\", "/"))
 
         for pattern in self.policy.denied_paths:
             pattern_expanded = str(Path(pattern).expanduser()).replace("\\", "/")
             normalized_pattern = str(pattern).replace("\\", "/")
-            if fnmatch(expanded, pattern_expanded) or fnmatch(raw, normalized_pattern):
+            if any(
+                fnmatch(value, pattern_expanded) or fnmatch(value, normalized_pattern)
+                for value in variants
+            ):
                 return False, f"Path matches denied pattern: {pattern}"
 
         if self.policy.allowed_paths:

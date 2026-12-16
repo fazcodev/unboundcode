@@ -305,7 +305,15 @@ def create_app(*, dev: bool = False, replay_inbox: bool = True) -> FastAPI:
                 status_code=403,
                 content={"error": "Local dashboard access only", "code": "FORBIDDEN"},
             )
-        return await call_next(request)
+        response = await call_next(request)
+        # L1: security headers and no remote images in dashboard pages.
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "img-src 'self' data:; frame-ancestors 'self'",
+        )
+        return response
 
     @app.exception_handler(StarletteHTTPException)
     @app.exception_handler(HTTPException)

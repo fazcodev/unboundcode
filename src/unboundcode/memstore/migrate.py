@@ -443,6 +443,12 @@ def _record_values(service: MemoryService, record: dict[str, Any]) -> dict[str, 
     content = normalize_text(str(record.get("content") or ""))
     if not content:
         raise ValueError("content is empty")
+    from unboundcode.memstore.secrets import scan
+
+    if scan(content) or scan(str(record.get("subject") or "")) or scan(
+        str(record.get("rationale") or "")
+    ):
+        raise ValueError("SECRET_DETECTED")
     tags_value = record.get("tags")
     if tags_value is None:
         tags_value = []

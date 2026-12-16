@@ -15,6 +15,8 @@ The gate does not execute tools and does not import UI code. Callers pass a
 
 from __future__ import annotations
 
+import os
+import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -141,8 +143,32 @@ def attachment_scope(
 # write crosses the project boundary; each needs a fresh human decision.
 _NEVER_AUTO_APPROVE = {"checkpoint_restore", "memory_export", "memory_import"}
 
+def _env_request(args: dict[str, Any]) -> list[str] | None:
+    raw = args.get("env")
+    if raw is None or raw == []:
+        return []
+    if not isinstance(raw, list):
+        return None
+    names: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", item):
+            return None
+        if item not in names:
+            names.append(item)
+    return names
+
+
+def _saved_prefix_matches(tool_name: str, args: dict[str, Any]) -> bool:
+    from unboundcode.auth.permissions_store import matches_prefix
+
+    command = args.get("command")
+    return isinstance(command, str) and matches_prefix(tool_name, command)
+
+
 def _never_auto_approve(tool_name: str, args: dict[str, Any]) -> bool:
     if tool_name in _NEVER_AUTO_APPROVE:
+        return True
+    if tool_name == "bash_execute" and _env_request(args):
         return True
     if tool_name == "memory_forget" and bool(args.get("hard")):
         return True
@@ -354,6 +380,29 @@ class PermissionGate:
             if declared_capabilities is not None
             else self.capabilities_for(tool_name, args)
         )
+        if tool_name == "bash_execute":
+            from unboundcode.display_safety import has_unsafe_command_chars
+
+            command_text = args.get("command")
+            if isinstance(command_text, str) and has_unsafe_command_chars(command_text):
+                return self._deny(
+                    display_name,
+                    "Command contains control or direction characters",
+                    session_id,
+                    denied_by="policy",
+                )
+            requested_env = _env_request(args)
+            if requested_env is None:
+                return self._deny(
+                    display_name, "Invalid env request", session_id
+                )
+            missing = [name for name in requested_env if name not in os.environ]
+            if missing:
+                return self._deny(
+                    display_name,
+                    "Not set in the parent environment: " + ", ".join(missing[:5]),
+                    session_id,
+                )
         profile_capabilities = _ATTACHMENT_CAPABILITIES.get()
         is_attachment = profile_capabilities is not None
         if profile_capabilities is not None:
@@ -435,10 +484,22 @@ class PermissionGate:
                         session_id,
                         denied_by="policy",
                     )
-                choice = prompter(display_name, args, "manual approval required")
-                # A chat only has yes and no; "yes to all" and "yes to this
-                # tool" would change approval state for later local turns.
-                if choice == "y" or (choice in ("a", "t") and not is_attachment):
+                env_requested = bool(_env_request(args))
+                prompt_reason = (
+                    "environment access requires your approval; never auto-approved"
+                    if env_requested
+                    else "manual approval required"
+                )
+                choice = prompter(display_name, args, prompt_reason)
+                # An env request accepts only an explicit y. Other
+                # never-auto tools keep their existing one-time behavior.
+                if env_requested:
+                    allowed = choice == "y"
+                else:
+                    allowed = choice == "y" or (
+                        choice in ("a", "t") and not is_attachment
+                    )
+                if allowed:
                     method = "user"
                 else:
                     return self._deny(
@@ -448,6 +509,9 @@ class PermissionGate:
                         method="user",
                         denied_by="user",
                     )
+            elif tool_name == "bash_execute" and _saved_prefix_matches(tool_name, args):
+                # H4: a saved per-project simple-command prefix rule.
+                method = "user"
             elif not is_attachment and (
                 context.auto_approve_ask or tool_name in context.auto_approve_tools
             ):
@@ -471,7 +535,25 @@ class PermissionGate:
                     context.auto_approve_ask = True
                     method = "user"
                 elif choice == "t":
-                    context.auto_approve_tools.add(tool_name)
+                    if tool_name == "bash_execute":
+                        from unboundcode.auth.permissions_store import (
+                            add_prefix,
+                            shell_prefix_for_command,
+                        )
+
+                        command = str(args.get("command") or "")
+                        prefix = shell_prefix_for_command(command)
+                        if not prefix:
+                            return self._deny(
+                                display_name,
+                                "t is not available for compound shell commands; use y for this one",
+                                session_id,
+                                method="user",
+                                denied_by="user",
+                            )
+                        add_prefix(prefix, command)
+                    else:
+                        context.auto_approve_tools.add(tool_name)
                     method = "user"
                 elif choice == "y":
                     method = "user"
@@ -597,14 +679,18 @@ class PermissionGate:
     ) -> None:
         if not self.audit_log:
             return
-        self.audit_log.log(
-            AuditEvent(
-                event_type=event_type,
-                session_id=session_id if session_id is not None else self.session_id,
-                tool_name=tool_name,
-                capability=capability.value if capability else "",
-                data=data,
-                success=success,
-                risk_level=risk_level,
-            )
+        event = AuditEvent(
+            event_type=event_type,
+            session_id=session_id if session_id is not None else self.session_id,
+            tool_name=tool_name,
+            capability=capability.value if capability else "",
+            data=data,
+            success=success,
+            risk_level=risk_level,
         )
+        # M1: permission decisions are written immediately, not buffered.
+        log_now = getattr(self.audit_log, "log_now", None)
+        if callable(log_now):
+            log_now(event)
+        else:
+            self.audit_log.log(event)

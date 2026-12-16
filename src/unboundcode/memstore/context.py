@@ -130,17 +130,25 @@ def _source_path(fact: Fact) -> str | None:
     return None
 
 
+def _escape_fact(value: str) -> str:
+    # N6: repo text must not break out of the <unboundcode_memory> tag.
+    return (value or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def render_line(fact: Fact, *, max_content_chars: int = 240) -> str:
     label = IMPORTANCE_LABELS.get(fact.importance, "medium")
     source = _source_path(fact)
+    origin = getattr(fact, "origin", "")
+    origin_text = getattr(origin, "value", origin)
+    origin_tag = " origin=repo" if str(origin_text) == "repo" else ""
     line = (
-        f"[{fact.id}] {fact.type}/{label} "
+        f"[{fact.id}] {fact.type}/{label}{origin_tag} "
         f"conf={fact.effective_confidence:.2f} \u00b7 "
-        f"{_one_line(fact.subject, 60)} \u00b7 "
-        f"{_one_line(fact.content, max_content_chars)}"
+        f"{_escape_fact(_one_line(fact.subject, 60))} \u00b7 "
+        f"{_escape_fact(_one_line(fact.content, max_content_chars))}"
     )
     if source:
-        line += f" ({source})"
+        line += f" ({_escape_fact(source)})"
     return line
 
 

@@ -201,7 +201,8 @@ async def chat_websocket(websocket: WebSocket):
                     await websocket.send_json({"type": "done"})
                     continue
 
-            agent.approval_context.auto_approve_ask = not stream_events
+            # N5: never auto-approve just because the client skipped streaming.
+            agent.approval_context.auto_approve_ask = False
 
             events: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
@@ -339,8 +340,9 @@ async def chat_http(
             conversation_id=request.conversation_id,
             role_models=_role_models(),
         )
-        # HTTP chat has no terminal prompt; only ASK decisions are auto-approved.
-        agent.approval_context.auto_approve_ask = True
+        # N5: HTTP chat never auto-approves ASK decisions. With no prompt
+        # available, the gate denies them instead of running unattended.
+        agent.approval_context.auto_approve_ask = False
         response = await agent.run(request.message)
         return ChatResponse(
             response=response,

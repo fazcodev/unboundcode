@@ -64,12 +64,15 @@ class LspClient:
         if self._started and self.running:
             return
         try:
+            from unboundcode.provider_env import process_env
+
             self._proc = await asyncio.create_subprocess_exec(
                 *self.command,
                 cwd=str(self.root),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=process_env(),
             )
         except (OSError, ValueError) as error:
             raise LspError(f"could not start {self.command[0]}: {error}") from error

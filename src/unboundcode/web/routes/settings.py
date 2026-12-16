@@ -287,17 +287,23 @@ async def update_settings(
             if api_key:  # Only update if key is provided
                 credentials[provider_name] = api_key
 
-        # Save credentials
-        with open(creds_path, "w") as f:
-            yaml.dump(credentials, f, default_flow_style=False)
-        os.chmod(creds_path, 0o600)  # Secure permissions
+        # Save credentials atomically with owner-only permissions (C3).
+        from unboundcode.auth.file_security import write_secret_file
+
+        write_secret_file(creds_path, yaml.dump(credentials, default_flow_style=False))
         changed = True
 
-    # Save config
+    # Save config (owner-only; never includes api_key fields).
     if changed:
+        from unboundcode.auth.file_security import write_secret_file
+
         config_path = get_config_path()
-        with open(config_path, "w") as f:
-            yaml.dump(config, f, default_flow_style=False)
+        providers = config.get("providers") if isinstance(config, dict) else None
+        if isinstance(providers, dict):
+            for entry in providers.values():
+                if isinstance(entry, dict):
+                    entry.pop("api_key", None)
+        write_secret_file(config_path, yaml.dump(config, default_flow_style=False))
 
         return {"success": True, "message": "Settings saved"}
 

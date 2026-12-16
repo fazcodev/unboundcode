@@ -878,9 +878,12 @@ def remove_custom_model(provider: str, model: str) -> bool:
 
 
 def get_config_dir() -> Path:
-    """Get the UnboundCode config directory."""
+    """Get the UnboundCode config directory (owner-only, M2)."""
+    from unboundcode.auth.file_security import restrict_dir_to_owner
+
     config_dir = Path.home() / ".unboundcode"
     config_dir.mkdir(parents=True, exist_ok=True)
+    restrict_dir_to_owner(config_dir)
     return config_dir
 
 
@@ -895,44 +898,62 @@ def get_credentials_path() -> Path:
 
 
 def load_config() -> dict[str, Any]:
-    """Load existing configuration."""
+    """Load existing configuration and migrate keys out of config.yaml (N4)."""
     config_path = get_config_path()
-    if config_path.exists():
-        with open(config_path) as f:
-            return yaml.safe_load(f) or {}
-    return {}
+    if not config_path.exists():
+        return {}
+    with open(config_path) as f:
+        data = yaml.safe_load(f) or {}
+    if not isinstance(data, dict):
+        return {}
+    migrated = False
+    providers = data.get("providers")
+    if isinstance(providers, dict):
+        for name, entry in list(providers.items()):
+            if not isinstance(entry, dict) or not entry.get("api_key"):
+                continue
+            try:
+                save_credential(str(name), str(entry["api_key"]))
+            except Exception as error:  # noqa: BLE001 - keep the key in memory
+                print(f"Could not move the {name} API key out of config.yaml: {error}")
+                continue
+            entry.pop("api_key", None)
+            migrated = True
+            print(
+                f"Moved the {name} API key from config.yaml to "
+                f"{get_credentials_path()}."
+            )
+    if migrated:
+        save_config(data)
+    return data
 
 
 def save_config(config: dict[str, Any]) -> None:
-    """Save configuration to file."""
-    config_path = get_config_path()
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(config_path, "w") as f:
-        yaml.dump(config, f, default_flow_style=False)
+    """Save configuration to file without API keys (N4, C3)."""
+    from unboundcode.auth.file_security import write_secret_file
+
+    providers = config.get("providers") if isinstance(config, dict) else None
+    if isinstance(providers, dict):
+        for entry in providers.values():
+            if isinstance(entry, dict):
+                entry.pop("api_key", None)
+    write_secret_file(get_config_path(), yaml.dump(config, default_flow_style=False))
 
 
 def save_credential(provider: str, api_key: str) -> None:
-    """Save API key to credentials file securely.
+    """Save API key atomically with owner-only permissions (C3)."""
+    from unboundcode.auth.file_security import write_secret_file
 
-    A later save replaces the key stored for the same provider, so the newest
-    key is the one that gets used.
-    """
     creds_path = get_credentials_path()
-
-    # Load existing credentials
     creds = {}
     if creds_path.exists():
-        with open(creds_path) as f:
-            creds = yaml.safe_load(f) or {}
-
-    # Save new credential
+        try:
+            with open(creds_path) as f:
+                creds = yaml.safe_load(f) or {}
+        except Exception:
+            creds = {}
     creds[provider] = api_key
-
-    with open(creds_path, "w") as f:
-        yaml.dump(creds, f, default_flow_style=False)
-
-    # Set restrictive permissions
-    creds_path.chmod(0o600)
+    write_secret_file(creds_path, yaml.dump(creds, default_flow_style=False))
 
 
 def load_credential(provider: str) -> str | None:

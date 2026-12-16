@@ -173,9 +173,26 @@ def describe_tool_call(name: str, arguments: Any) -> dict[str, Any]:
 
     if name == "bash_execute":
         command = _text(args.get("command"))
+        detail = _text(args.get("working_directory")) or "project directory"
+        requested_env = args.get("env")
+        if isinstance(requested_env, list) and requested_env:
+            try:
+                from unboundcode.provider_env import provider_env_vars
+
+                provider_names = provider_env_vars()
+            except Exception:  # noqa: BLE001 - display must still work
+                provider_names = frozenset()
+            labels = []
+            for raw_name in requested_env[:10]:
+                env_name = str(raw_name)
+                if env_name in provider_names:
+                    labels.append(f"{env_name} (AI provider key)")
+                else:
+                    labels.append(env_name)
+            detail += "\nEnv access requested: " + ", ".join(labels)
         display.update(
             title="Run command",
-            detail=_text(args.get("working_directory")) or "project directory",
+            detail=detail,
             code=command,
             language="bash",
             kind="command",
@@ -268,6 +285,19 @@ def describe_tool_call(name: str, arguments: Any) -> dict[str, Any]:
 
     if not display["detail"] and display["code"]:
         display["detail"] = display["code"]
+    try:
+        from unboundcode.display_safety import escape_display
+
+        for key in ("title", "detail", "code"):
+            if isinstance(display.get(key), str):
+                display[key] = escape_display(display[key])
+        rows = display.get("diff")
+        if isinstance(rows, list):
+            for row in rows:
+                if isinstance(row, dict) and isinstance(row.get("text"), str):
+                    row["text"] = escape_display(row["text"])
+    except Exception:  # noqa: BLE001 - never break the approval panel
+        pass
     return display
 
 

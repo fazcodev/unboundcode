@@ -340,11 +340,8 @@ def switch_session(agent: Any, key: str) -> str | None:
     )
     context = getattr(agent, "approval_context", None)
     if context is not None:
-        # The switch belongs to the session, so a resumed session gets back
-        # the state it was last left with.
-        context.auto_approve_ask = bool(
-            session.metadata.get(AUTO_APPROVE_STATE)
-        )
+        # H4: never restore auto-approve silently. Ask the user to turn it on.
+        context.auto_approve_ask = False
     agent._system_persisted = any(
         message.role == "system" for message in session.messages
     )

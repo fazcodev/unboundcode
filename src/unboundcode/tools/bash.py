@@ -49,6 +49,16 @@ class BashExecuteTool(Tool):
                     "type": "integer",
                     "description": "Lower the combined output cap for this call",
                 },
+                "env": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Exact environment variable names the command needs "
+                        "from the user's shell (for example ['AWS_PROFILE']). "
+                        "The user gets a manual y/n prompt; it is never "
+                        "auto-approved and lasts for this command only."
+                    ),
+                },
             },
             "required": ["command"],
         }
@@ -70,6 +80,7 @@ class BashExecuteTool(Tool):
         timeout: int = 60,
         background: bool = False,
         max_output_bytes: int | None = None,
+        env: list[str] | None = None,
         **kwargs: Any,
     ) -> ToolResult:
         args: dict[str, Any] = {
@@ -81,4 +92,6 @@ class BashExecuteTool(Tool):
             args["working_directory"] = working_directory
         if max_output_bytes is not None:
             args["max_output_bytes"] = max_output_bytes
+        if env:
+            args["env"] = list(env)
         return await get_tool_executor().call_for_tool("bash_execute", args)

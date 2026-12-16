@@ -833,6 +833,16 @@ def scan_secrets(text: str, *, start_line: int = 1) -> list[dict[str, Any]]:
     return findings
 
 
+def _reject_redacted_copy(old: str | None, new: str) -> None:
+    """H6 write guard: refuse a literal [REDACTED] placeholder copied from context."""
+
+    if "[REDACTED]" in (new or "") and "[REDACTED]" not in (old or ""):
+        raise ToolOpError(
+            "REDACTED_PLACEHOLDER",
+            "The new content contains [REDACTED]. Use the real value instead of copying the redaction marker, then retry.",
+        )
+
+
 def _scan_added(old: str | None, new: str) -> list[dict[str, Any]]:
     if old is None:
         return scan_secrets(new)
@@ -966,6 +976,7 @@ def write(args: dict[str, Any], *, cwd: str | Path, caps: dict[str, Any], policy
         if expected_hash != actual:
             raise _stale_error(path, expected_hash, actual)
 
+    _reject_redacted_copy(old_text, content)
     findings = _scan_added(old_text, content)
     if findings and not allow_secret:
         raise ToolOpError(
@@ -1167,6 +1178,7 @@ def edit(args: dict[str, Any], *, cwd: str | Path, caps: dict[str, Any], policy:
             f"Edited content is {len(raw_new)} bytes; the limit is {max_file_bytes} bytes",
         )
 
+    _reject_redacted_copy(content, updated)
     findings = _scan_added(content, updated)
     if findings and not bool(args.get("allow_secret", False)):
         raise ToolOpError(
@@ -1304,6 +1316,46 @@ async def shell(
     if not working.is_dir():
         raise ToolOpError("NOT_A_DIR", f"Working directory not found: {working}")
 
+    from unboundcode.provider_env import (
+        is_secret_env_name,
+        removed_secret_names,
+        scrubbed_env,
+    )
+
+    raw_env = args.get("env")
+    requested_env: list[str] = []
+    if raw_env:
+        if not isinstance(raw_env, list):
+            raise ToolOpError("INVALID_ARGUMENT", "'env' must be a list of names")
+        for item in raw_env:
+            if not isinstance(item, str) or not re.match(
+                r"^[A-Za-z_][A-Za-z0-9_]*$", item
+            ):
+                raise ToolOpError("INVALID_ARGUMENT", f"Invalid env name: {item!r}")
+            if item not in requested_env:
+                requested_env.append(item)
+    approved_env = [name for name in requested_env if name in os.environ]
+    child_env = scrubbed_env(allow=approved_env)
+    removed_env = removed_secret_names(child_env)
+
+    def _env_hint(exit_code: int | None) -> str:
+        referenced = [
+            name
+            for name in removed_env
+            if re.search(
+                rf"\${re.escape(name)}\b|\$\{{{re.escape(name)}\}}|%{re.escape(name)}%",
+                command,
+            )
+        ]
+        if not referenced and not (exit_code not in (0, None) and removed_env):
+            return ""
+        names = (referenced or removed_env)[:3]
+        return (
+            "Not passed to the shell: "
+            + ", ".join(names)
+            + ". Use env: [...] in bash_execute to ask the user."
+        )
+
     log_root = Path(log_dir)
     log_root.mkdir(parents=True, exist_ok=True)
     call_id = _safe_id(str(args.get("id") or call_id or uuid.uuid4().hex[:12]))
@@ -1334,7 +1386,7 @@ async def shell(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            env=scrubbed_env(),
+            env=child_env,
             **kwargs,
         )
         try:
@@ -1344,6 +1396,9 @@ async def shell(
         except OSError:
             pass
         output = f"Background process started (PID: {process.pid}). Log: {log_path}"
+        hint = _env_hint(None)
+        if hint:
+            output += f"\n\n{hint}"
         return output, {
             "bytes": len(output.encode("utf-8")),
             "lines": 1,
@@ -1391,7 +1446,7 @@ async def shell(
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=scrubbed_env(),
+        env=child_env,
         **kwargs,
     )
 
@@ -1435,6 +1490,9 @@ async def shell(
     output, dropped = limits.truncate_bytes(combined, combined_cap)
     truncated = dropped > 0 or stdout_dropped or stderr_dropped
     output = output.rstrip() or "(No output)"
+    hint = _env_hint(None if timed_out else process.returncode)
+    if hint:
+        output = f"{output}\n\n{hint}"
 
     status = {
         # A timeout has no meaningful exit code: it was terminated.

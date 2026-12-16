@@ -268,13 +268,14 @@ class MCPClient:
         # Build environment with config env vars. Provider credentials are
         # removed even when the config names them explicitly: a tool server
         # must not be able to read a key the model may not see.
+        from unboundcode.binaries import resolve_binary
         from unboundcode.provider_env import (
             expand_env,
+            process_env,
             provider_env_vars,
-            scrubbed_env,
         )
 
-        env = scrubbed_env()
+        env = process_env()
         blocked = provider_env_vars()
         for key, value in config.env.items():
             if key in blocked:
@@ -282,8 +283,13 @@ class MCPClient:
             # Expand against the scrubbed map, never the parent environment.
             env[key] = expand_env(value, env)
 
-        # Start the server process
-        cmd = [config.command] + config.args
+        # Start the server process; never resolve a planted workspace binary.
+        resolved = resolve_binary(config.command, workspace=Path.cwd())
+        if resolved is None:
+            raise FileNotFoundError(
+                f"MCP command '{config.command}' was not found in PATH"
+            )
+        cmd = [resolved] + config.args
         process = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,

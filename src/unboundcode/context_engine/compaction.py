@@ -510,11 +510,9 @@ class ContextCompactor:
             result.reason = "nothing to compact"
             return result
 
-        previous_text = (
-            render_checkpoint(previous)
-            if previous is not None
-            else find_previous_checkpoint(work) or ""
-        )
+        # N6: use only the persisted checkpoint, never a message that looks
+        # like a checkpoint (first compaction after /clear has none).
+        previous_text = render_checkpoint(previous) if previous is not None else ""
         active_request = ""
         for message in old:
             if message_role(message) != "user":

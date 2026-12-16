@@ -43,6 +43,7 @@ from unboundcode.cli_auto_approve import (
     handle_auto_approve_command,
     restore_auto_approve,
 )
+from unboundcode.cli_permissions import handle_permissions_command
 from unboundcode.cli_busy_commands import run_busy_command
 from unboundcode.cli_checkpoint import checkpoint_app
 from unboundcode.cli_help import (
@@ -183,6 +184,9 @@ def main(
         None, "--worktree/--no-worktree",
         help="Run this session in a hidden isolated workspace (internal "
              "branch) instead of the shared checkout; default from config"),
+    trust: bool = typer.Option(
+        False, "--trust",
+        help="Trust the current folder for this run (docs, skills, memory, hooks, LSP)"),
 ) -> None:
     """Open Source AI Coding Agent — autonomous, swarming, zero-config.
 
@@ -196,6 +200,14 @@ def main(
         unboundcode agent start             # 24/7 daemon
         unboundcode agent soul              # View proactive behaviors
     """
+    from unboundcode.binaries import disable_current_directory_lookup
+
+    disable_current_directory_lookup()
+    if trust:
+        import os
+
+        os.environ["UNBOUNDCODE_TRUST_FOLDER"] = "1"
+
     if help_:
         print_cli_help(console)
         raise typer.Exit()
@@ -1414,6 +1426,34 @@ def _run_chat(
 
     # Read security/routing from config (no CLI flags needed)
     settings = get_settings()
+    # C4: ask once per folder in interactive sessions; Enter means No.
+    if not headless:
+        try:
+            import os
+            from pathlib import Path
+
+            from unboundcode.folder_trust import (
+                is_folder_trusted,
+                set_folder_trust,
+            )
+
+            if (
+                os.environ.get("UNBOUNDCODE_TRUST_FOLDER") != "1"
+                and not is_folder_trusted(Path.cwd())
+            ):
+                from rich.prompt import Confirm
+
+                if Confirm.ask(
+                    "Trust this folder? Loads its UNBOUNDCODE.md, skills, memory, hooks, and LSP.",
+                    default=False,
+                ):
+                    set_folder_trust(Path.cwd(), True)
+                else:
+                    console.print(
+                        "[dim]Folder not trusted. /trust enables docs, skills, memory, hooks, and LSP later.[/dim]"
+                    )
+        except Exception:  # noqa: BLE001 - trust prompt must not block startup
+            pass
     security_profile = settings.security.profile
     routing_profile_str = settings.routing.profile
     queue = PromptQueue()
@@ -1924,6 +1964,39 @@ def _run_chat(
             if handle_auto_approve_command(user_input, agent=agent, output=console):
                 continue
 
+            if handle_permissions_command(user_input, output=console):
+                continue
+
+            if user_input.lower() == "/reveal-secrets" or user_input.lower().startswith(
+                "/reveal-secrets "
+            ):
+                from unboundcode.redaction import reveal_secrets
+
+                parts = user_input.split()
+                seconds = 60
+                if len(parts) > 1 and parts[1].isdigit():
+                    seconds = int(parts[1])
+                shown = reveal_secrets(seconds)
+                console.print(
+                    f"[yellow]Vendor secrets visible in model context for {shown} seconds.[/yellow] "
+                    "Storage and outbound redaction stay on."
+                )
+                continue
+
+            if user_input.lower() == "/trust" or user_input.lower().startswith("/trust "):
+                from unboundcode.folder_trust import is_folder_trusted, set_folder_trust
+
+                parts = user_input.split()
+                want = None
+                if len(parts) > 1:
+                    want = parts[1].lower() in ("on", "true", "1", "yes")
+                new_state = (not is_folder_trusted(Path.cwd())) if want is None else want
+                set_folder_trust(Path.cwd(), new_state)
+                console.print(
+                    f"[green]Folder trusted[/green]" if new_state else "[yellow]Folder untrusted[/yellow]"
+                )
+                continue
+
             if user_input.lower() == "/help":
                 print_session_help(
                     console,
@@ -2356,6 +2429,28 @@ def _run_chat(
         close = getattr(agent, "close", None)
         if callable(close):
             close()
+
+
+@app.command("trust")
+def trust_command(
+    path: str = typer.Argument(".", help="Folder to trust or untrust"),
+    off: bool = typer.Option(False, "--off", help="Remove trust from the folder"),
+) -> None:
+    """Trust a folder for project docs, skills, memory, hooks, and LSP."""
+    from pathlib import Path
+
+    from unboundcode.folder_trust import set_folder_trust
+
+    root = Path(path).expanduser().resolve()
+    if not root.is_dir():
+        console.print(f"[red]Not a folder:[/red] {root}")
+        raise typer.Exit(1)
+    if off:
+        set_folder_trust(root, False)
+        console.print(f"[yellow]Trust removed[/yellow] for {root}")
+    else:
+        set_folder_trust(root, True)
+        console.print(f"[green]Folder trusted[/green] for {root}")
 
 
 @app.command()

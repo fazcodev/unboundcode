@@ -91,12 +91,25 @@ class BootstrapLoader:
         self._cache: dict[str, str] = {}
 
     def _search_paths(self, filename: str) -> list[Path]:
-        """Get the search paths for a bootstrap file."""
-        return [
-            self.project_path / filename,
-            self.project_path / ".unboundcode" / filename,
-            self.global_path / filename,
-        ]
+        """Get the search paths for a bootstrap file (C4 folder trust)."""
+        if filename in ("SOUL.md", "USER.md", "IDENTITY.md", "MEMORY.md"):
+            return [self.global_path / filename]
+        try:
+            from unboundcode.folder_trust import is_folder_trusted
+
+            trusted = is_folder_trusted(self.project_path)
+        except Exception:  # noqa: BLE001 - fail closed for project sources
+            trusted = False
+        paths: list[Path] = []
+        if trusted:
+            paths.extend(
+                [
+                    self.project_path / filename,
+                    self.project_path / ".unboundcode" / filename,
+                ]
+            )
+        paths.append(self.global_path / filename)
+        return paths
 
     def _load_file(self, filename: str) -> str | None:
         """Load a bootstrap file from the first found location.

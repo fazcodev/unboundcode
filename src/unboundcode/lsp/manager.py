@@ -105,10 +105,12 @@ def detect_languages(root: str | Path, *, max_files: int = 400) -> list[str]:
 
 
 def _default_command(language: str) -> list[str] | None:
+    from unboundcode.binaries import resolve_binary
+
     command = SERVER_COMMANDS.get(language)
     if not command:
         return None
-    resolved = shutil.which(command[0])
+    resolved = resolve_binary(command[0])
     if not resolved:
         return None
     return [resolved, *command[1:]]
@@ -206,6 +208,7 @@ class LspManager:
     debounce: float = 0.3
     client_factory: Callable[..., LspClient] = LspClient
     command_resolver: Callable[[str], list[str] | None] | None = None
+    enforce_trust: bool = False
     _servers: dict[tuple[str, str], _Server] = field(default_factory=dict)
     _pending: dict[tuple[str, str], asyncio.Task] = field(default_factory=dict)
     _notes: list[str] = field(default_factory=list)
@@ -220,6 +223,30 @@ class LspManager:
     def __post_init__(self) -> None:
         if self.command_resolver is None:
             self.command_resolver = _default_command
+
+    def _trusted(self, root: str) -> bool:
+        if not self.enforce_trust:
+            return True
+        try:
+            from unboundcode.folder_trust import is_folder_trusted
+
+            return is_folder_trusted(root)
+        except Exception:  # noqa: BLE001 - fail closed only when enforced
+            return False
+
+    def _safe_command(self, command: list[str], root: str) -> list[str] | None:
+        from unboundcode.binaries import resolve_binary
+
+        if not command:
+            return None
+        first = resolve_binary(command[0], workspace=root)
+        if first is None:
+            # Custom test resolvers may use synthetic names; production's
+            # default resolver always returns a safe absolute path.
+            if self.enforce_trust:
+                return None
+            return command
+        return [first, *command[1:]]
 
     def notify_changed(self, path: str | Path, worktree: str | Path | None = None) -> None:
         """Queue a debounced diagnostic check. Never blocks the caller."""
@@ -257,6 +284,8 @@ class LspManager:
         if not self.enabled:
             return []
         root = str(Path(worktree).resolve())
+        if not self._trusted(root):
+            return []
         candidates = (
             list(languages) if languages is not None else detect_languages(root)
         )
@@ -265,6 +294,8 @@ class LspManager:
             if (root, language) in self._disabled:
                 continue
             command = self.command_resolver(language)
+            if command:
+                command = self._safe_command(command, root)
             if not command:
                 if language not in self._missing_logged:
                     self._missing_logged.add(language)
@@ -282,6 +313,8 @@ class LspManager:
         if not self.enabled:
             return
         root = str(Path(worktree).resolve())
+        if not self._trusted(root):
+            return
         # Existing servers already cover this checkout. Warm again only after
         # the idle sweep has dropped them, so a per-turn call stays cheap.
         if any(key[0] == root for key in self._servers):
@@ -325,9 +358,13 @@ class LspManager:
         root = str(Path(worktree).resolve())
         if not self.enabled or not language or (root, language) in self._disabled:
             return None
+        if not self._trusted(root):
+            return None
         if not target.is_file():
             return None
         command = self.command_resolver(language)
+        if command:
+            command = self._safe_command(command, root)
         if not command:
             if language not in self._missing_logged:
                 self._missing_logged.add(language)
@@ -499,6 +536,7 @@ def get_manager() -> LspManager:
                 timeout=config.timeout_ms / 1000,
                 max_diagnostics=config.max_diagnostics,
                 idle_timeout=float(config.idle_timeout_seconds),
+                enforce_trust=True,
             )
         except Exception:  # noqa: BLE001 - diagnostics are optional
             _manager = LspManager()

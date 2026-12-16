@@ -390,9 +390,27 @@ class AgentDaemon:
                 interactive=False,
             )
 
-            # Auto-approve ASK decisions in daemon mode (no human at the
-            # keyboard). Policy and capability denials remain final.
-            agent.approval_context.auto_approve_ask = True
+            # C2: only manual tasks are fully auto-approved. Repo-fed and
+            # remote sources may write files, but shell/network ASK needs a
+            # user opt-in (daemon.auto_approve_sources). Policy denials stay.
+            auto_sources = {
+                str(item) for item in (getattr(settings.daemon, "auto_approve_sources", []) or [])
+            }
+            source_root = task.source.split(":", 1)[0]
+            full_auto = (
+                task.source == "manual"
+                or task.source in auto_sources
+                or source_root in auto_sources
+            )
+            if full_auto:
+                agent.approval_context.auto_approve_ask = True
+            else:
+                agent.approval_context.auto_approve_ask = False
+                agent.approval_context.auto_approve_tools = {
+                    "file_write",
+                    "file_edit",
+                    "file_move",
+                }
 
             # Proactive tasks bail faster on stuck detection (2 warnings instead of 3)
             if is_proactive:
@@ -403,7 +421,7 @@ class AgentDaemon:
             llm_provider._request_type = "daemon"
 
             console.print(
-                f"    [dim]Agent initialized, executing (auto-approve on, max_iters={max_iters})...[/dim]")
+                f"    [dim]Agent initialized, executing (auto-approve {'on' if full_auto else 'write-only'}, max_iters={max_iters})...[/dim]")
 
             # Enhance task description with context for messaging tasks
             task_description = task.description
@@ -549,6 +567,7 @@ class AgentDaemon:
         tasks_dir = self.project_path / ".unboundcode" / "tasks"
         tasks_md = self.project_path / "TASKS.md"
         processed_file = self.state_dir / "processed_tasks.json"
+        project_id = str(self.project_path.resolve())
 
         # Load processed task tracking
         processed: set[str] = set()
@@ -563,11 +582,25 @@ class AgentDaemon:
             with open(processed_file, "w") as f:
                 json.dump(list(processed), f)
 
+        # C2: snapshot existing items at startup so a cloned repo's
+        # TASKS.md does not run on first start. Only later additions run.
+        if tasks_dir.exists():
+            for task_file in tasks_dir.glob("*.md"):
+                processed.add(
+                    f"{project_id}:file:{task_file.name}:{task_file.stat().st_mtime}"
+                )
+        if tasks_md.exists():
+            for line in tasks_md.read_text(encoding="utf-8").splitlines():
+                task_text = line.strip()[6:].strip() if line.strip().startswith("- [ ] ") else ""
+                if task_text:
+                    processed.add(f"{project_id}:tasks_md:{task_text}")
+        save_processed()
+
         while not self._shutdown_event.is_set():
             # Check .unboundcode/tasks/ directory
             if tasks_dir.exists():
                 for task_file in tasks_dir.glob("*.md"):
-                    file_key = f"file:{task_file.name}:{task_file.stat().st_mtime}"
+                    file_key = f"{project_id}:file:{task_file.name}:{task_file.stat().st_mtime}"
                     if file_key not in processed:
                         content = task_file.read_text().strip()
                         if content:
@@ -586,7 +619,7 @@ class AgentDaemon:
                     stripped = line.strip()
                     if stripped.startswith("- [ ] "):
                         task_text = stripped[6:].strip()
-                        task_key = f"tasks_md:{task_text}"
+                        task_key = f"{project_id}:tasks_md:{task_text}"
                         if task_key not in processed and task_text:
                             self.submit_task(
                                 description=task_text,
@@ -982,12 +1015,18 @@ class AgentDaemon:
                     pass
 
         try:
-            # Build task list — always run main loop + file watcher + proactive engine
-            tasks = [
-                self._main_loop(),
-                self._watch_task_files(),
-                self._proactive_loop(),
-            ]
+            # Build task list. C2: the repo TASKS.md watcher is opt-in.
+            from unboundcode.config import get_settings
+
+            daemon_cfg = get_settings().daemon
+            tasks = [self._main_loop()]
+            if getattr(daemon_cfg, "watch_task_files", False):
+                tasks.append(self._watch_task_files())
+            else:
+                console.print(
+                    "[dim]TASKS.md watcher is off; set daemon.watch_task_files: true to enable.[/dim]"
+                )
+            tasks.append(self._proactive_loop())
             # Both the standalone and the in-process daemon honor the local
             # stop file (`agent stop` / dashboard stop), so either one stops
             # without a restart. A remote chat /kill is refused (Plan D1).

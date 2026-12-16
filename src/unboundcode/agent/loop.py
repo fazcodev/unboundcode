@@ -206,9 +206,9 @@ class AgentLoop(AgentEvents):
             )
             # Checkpoint-aware resume; classic mode never creates checkpoints.
             self._restored_messages = restore_context(self.conv_session)
-            # /auto-approve belongs to the session, not to this process.
-            if self.conv_session.metadata.get(AUTO_APPROVE_STATE):
-                self.approval_context.auto_approve_ask = True
+            # H4: do not restore auto-approve silently on resume. The user
+            # turns it back on with /auto-approve if they want it.
+            self.approval_context.auto_approve_ask = False
             # Same for the isolated-workspace switch (restored lazily on
             # the first turn; entering needs a running event loop).
             from unboundcode.sessions.manager import WORKSPACE_ISOLATED_STATE
@@ -332,13 +332,24 @@ class AgentLoop(AgentEvents):
                     border_style="yellow",
                 )
             )
+            env_request = tool_name == "bash_execute" and bool(arguments.get("env"))
+            if env_request:
+                self.console.print(
+                    "[yellow]Environment access is never auto-approved.[/yellow] "
+                    "[dim]y=yes, n=no (default)[/dim]"
+                )
+                return Prompt.ask(
+                    "Allow this environment access?",
+                    choices=["y", "n"],
+                    default="n",
+                )
             self.console.print(
                 "[dim]y=yes, n=no, a=yes to all, t=yes to this tool type[/dim]"
             )
             return Prompt.ask(
                 "Allow this operation?",
                 choices=["y", "n", "a", "t"],
-                default="y",
+                default="n",
             )
         finally:
             if frame is not None and frame.suspended:
@@ -877,9 +888,12 @@ class AgentLoop(AgentEvents):
 
                 # Add tool result to messages, preserving bounded partial output
                 # on failures (a timed-out shell still returns what it printed).
+                from unboundcode.redaction import redact_context
+
                 content = result.output if result.success else f"Error: {result.error}"
                 if not result.success and result.output:
                     content += f"\n\n{result.output}"
+                content = redact_context(content)
                 self.messages.append(
                     Message(
                         role="tool",

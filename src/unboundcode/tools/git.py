@@ -46,11 +46,16 @@ def _num(value: Any, default: int) -> int:
 
 async def _run_git(args: list[str], cwd: str, timeout: float) -> tuple[int, str, str]:
     """Run git with an argv list; returns (returncode, stdout, stderr)."""
+    from unboundcode.binaries import resolve_binary
+
+    git = resolve_binary("git", workspace=cwd)
+    if git is None:
+        return 127, "", "git was not found in PATH (or points inside the workspace)"
     process = await asyncio.create_subprocess_exec(
-        "git",
+        git,
         *args,
         cwd=cwd,
-        env=scrubbed_env(),
+        env=scrubbed_env(allow=("SSH_AUTH_SOCK",)),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )

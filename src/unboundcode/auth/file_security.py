@@ -12,7 +12,9 @@ dependency.
 from __future__ import annotations
 
 import logging
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -39,6 +41,36 @@ def restrict_to_owner(path: Path | str) -> None:
             logger.warning("Could not restrict permissions on %s: %s", path, exc)
     else:
         path.chmod(OWNER_ONLY_MODE)
+
+
+def write_secret_file(path: Path | str, data: str | bytes) -> None:
+    """Atomically write *data* to *path* with owner-only permissions (C3).
+
+    The temp file is created and restricted before it replaces the target, so
+    there is no window where the credential is readable by other users.
+    """
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    restrict_dir_to_owner(target.parent)
+    payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+    fd, temporary = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        restrict_to_owner(temporary)
+        os.replace(temporary, target)
+        restrict_to_owner(target)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
 
 
 def restrict_dir_to_owner(path: Path | str) -> None:

@@ -175,7 +175,9 @@ class Provider:
                     api_key=None,  # Will use GEMINI_API_KEY env var
                 )
         else:
-            self.config = settings.providers[self.provider_name]
+            # N4: keep the provider key off the shared settings object so a
+            # later save_config() never writes it into config.yaml.
+            self.config = settings.providers[self.provider_name].model_copy()
 
         # Usage tracking context (set by caller)
         self._session_id: str | None = None

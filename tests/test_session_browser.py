@@ -285,14 +285,15 @@ def test_switch_session_rebuilds_the_transcript(store) -> None:
     }
 
 
-def test_switch_session_restores_the_saved_auto_approve(store) -> None:
+def test_switch_session_does_not_restore_auto_approve(store) -> None:
     rows = collect_rows(store=store)
     target = str(rows[0]["key"])
     assert store.append_state(target, {AUTO_APPROVE_STATE: True})
     agent = _Agent(store)
 
     assert switch_session(agent, target) is not None
-    assert agent.approval_context.auto_approve_ask is True
+    # H4: auto-approve is never restored silently on resume.
+    assert agent.approval_context.auto_approve_ask is False
 
 
 def test_history_messages_keeps_the_answer_being_written() -> None:

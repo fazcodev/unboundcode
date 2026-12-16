@@ -92,30 +92,27 @@ def consume_bootstrap_nonce(nonce: str) -> Session | None:
     session = _manager.create_session(
         name="dashboard",
         session_type="api",
-        profile="developer",
+        profile="readonly",
         ttl_seconds=max(60, ttl),
     )
-    # Only this bootstrap session may hard-delete memory; bearer/script
-    # sessions that happen to hold MEMORY_DELETE still archive.
+    # H8: the dashboard session needs only config and memory capabilities.
     session.metadata["dashboard"] = True
     try:
-        from unboundcode.auth.capabilities import Capability
-        from unboundcode.config import get_settings
+        from unboundcode.auth.capabilities import Capability, CapabilitySet
 
-        # The loopback dashboard is the local administrative surface. The
-        # developer profile intentionally omits SYSTEM_CONFIG for agent
-        # sessions, so grant it to this bootstrap session explicitly.
-        session.capabilities.grant(
+        caps = CapabilitySet.empty()
+        for capability in (
             Capability.SYSTEM_CONFIG,
-            granted_by="local-dashboard",
-            reason="loopback dashboard session",
-        )
-        if get_settings().memory.allow_hard_delete:
-            session.capabilities.grant(
-                Capability.MEMORY_DELETE,
+            Capability.MEMORY_READ,
+            Capability.MEMORY_WRITE,
+            Capability.MEMORY_DELETE,
+        ):
+            caps.grant(
+                capability,
                 granted_by="local-dashboard",
-                reason="memory.allow_hard_delete=true",
+                reason="loopback dashboard session",
             )
+        session.capabilities = caps
     except Exception:
         pass
     return session
@@ -242,13 +239,22 @@ def authenticate_websocket(websocket: Any) -> Session | None:
     headers = getattr(websocket, "headers", {}) or {}
     if not host_allowed(str(headers.get("host", "") or "")):
         return None
-    origin = str(headers.get("origin", "") or "")
+    origin = str(headers.get("origin", "") or "").strip()
+    host_header = str(headers.get("host", "") or "").strip().lower()
+    authorization = str(headers.get("authorization", "") or "")
+    # N5: accept only the exact dashboard origin (or the local dev proxy).
     if origin:
         parsed = urlparse(origin)
-        if not _loopback_hostname(parsed.hostname or ""):
+        allowed = False
+        if parsed.scheme in ("http", "https") and parsed.netloc.lower() == host_header:
+            allowed = True
+        if origin.rstrip("/").lower() == "http://localhost:3000":
+            allowed = True
+        if not allowed:
             return None
+    elif not authorization.lower().startswith("bearer "):
+        return None
     token = websocket.cookies.get(COOKIE_NAME, "")
-    authorization = str(headers.get("authorization", "") or "")
     if authorization.lower().startswith("bearer "):
         token = authorization[7:].strip()
     return _manager.authenticate(token)

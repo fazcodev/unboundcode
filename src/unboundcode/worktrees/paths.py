@@ -40,9 +40,14 @@ class WorktreeEntry:
 
 def _run_git(path: str | Path, *args: str) -> str | None:
     """Run one read-only git command, returning stdout or ``None``."""
+    from unboundcode.binaries import resolve_binary
+
+    git = resolve_binary("git", workspace=path)
+    if git is None:
+        return None
     try:
         completed = subprocess.run(
-            ["git", "-C", str(path), *args],
+            [git, "-C", str(path), *args],
             capture_output=True,
             text=True,
             encoding="utf-8",

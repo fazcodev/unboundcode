@@ -60,7 +60,8 @@ def _message(text: str) -> IncomingMessage:
     return IncomingMessage(
         platform=Platform.TELEGRAM,
         chat_id="chat-1",
-        sender_id="sender",
+        # H5: a private chat sender id equals the chat id.
+        sender_id="chat-1",
         sender_name="Sender",
         text=text,
         message_id="msg-1",

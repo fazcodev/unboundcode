@@ -175,8 +175,16 @@ class SkillsEngine:
                 if skill:
                     self.skills[skill.name] = skill
 
+        # C4: project skills load only when the folder is trusted.
+        try:
+            from unboundcode.folder_trust import is_folder_trusted
+
+            project_trusted = is_folder_trusted(self.project_path)
+        except Exception:  # noqa: BLE001 - fail closed
+            project_trusted = False
+
         # Load project skills (override global)
-        if self.project_skills_dir.exists():
+        if project_trusted and self.project_skills_dir.exists():
             for skill_file in self.project_skills_dir.glob("*.yaml"):
                 skill = self._load_skill_file(skill_file)
                 if skill:
@@ -187,9 +195,9 @@ class SkillsEngine:
                 if skill:
                     self.skills[skill.name] = skill
 
-        # Load skills from UNBOUNDCODE.md
+        # Load skills from UNBOUNDCODE.md (trusted folders only, C4)
         unboundcode_md = self.project_path / "UNBOUNDCODE.md"
-        if unboundcode_md.exists():
+        if project_trusted and unboundcode_md.exists():
             content = unboundcode_md.read_text()
             md_skills = self._parse_skill_from_markdown(content)
             self.skills.update(md_skills)

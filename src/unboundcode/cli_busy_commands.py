@@ -29,7 +29,7 @@ from unboundcode.cli_help import (
 # Commands that only read state or flip a local switch. None of them touch the
 # running conversation, the provider, or the model configuration.
 ALLOWED: frozenset[str] = frozenset(
-    {"/help", "/status", "/session", "/auto-approve", "/autoapprove"}
+    {"/help", "/status", "/session", "/auto-approve", "/autoapprove", "/permissions"}
 )
 
 # Why a command has to wait for the current turn to finish.

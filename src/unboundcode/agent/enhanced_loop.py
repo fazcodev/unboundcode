@@ -368,10 +368,8 @@ class EnhancedAgentLoop(AgentEvents):
         # the message's index in the persisted session, the anchor every
         # compaction cut needs.
         self._restored_messages: list[Message] = restore_context(self.conv_session)
-        # /auto-approve belongs to the session: resuming a session gets back
-        # the switch it was last left with.
-        if self.conv_session.metadata.get(AUTO_APPROVE_STATE):
-            self.approval_context.auto_approve_ask = True
+        # H4: do not restore auto-approve silently on resume.
+        self.approval_context.auto_approve_ask = False
         # Same for the isolated-workspace switch: re-entered lazily on the
         # first turn (entering needs a running event loop).
         from unboundcode.sessions.manager import WORKSPACE_ISOLATED_STATE
@@ -656,13 +654,24 @@ class EnhancedAgentLoop(AgentEvents):
                     border_style="yellow",
                 )
             )
+            env_request = tool_name == "bash_execute" and bool(arguments.get("env"))
+            if env_request:
+                self.console.print(
+                    "[yellow]Environment access is never auto-approved.[/yellow] "
+                    "[dim]y=yes, n=no (default)[/dim]"
+                )
+                return Prompt.ask(
+                    "Allow this environment access?",
+                    choices=["y", "n"],
+                    default="n",
+                )
             self.console.print(
                 "[dim]y=yes, n=no, a=yes to all, t=yes to this tool type[/dim]"
             )
             return Prompt.ask(
                 "Allow this operation?",
                 choices=["y", "n", "a", "t"],
-                default="y",
+                default="n",
             )
         finally:
             if frame is not None and frame.suspended:
@@ -817,12 +826,15 @@ class EnhancedAgentLoop(AgentEvents):
 
         except Exception as e:
             # Audit: failure
+            from unboundcode.memstore.secrets import redact
+
+            safe_error = redact(str(e))
             if self.audit_log:
                 self.audit_log.log(AuditEvent(
                     event_type=AuditEventType.TOOL_ERROR,
                     session_id=self.conversation_id,
                     tool_name=call.name,
-                    data={"error": str(e)},
+                    data={"error": safe_error},
                     success=False,
                     risk_level="medium",
                 ))
@@ -1927,9 +1939,12 @@ class EnhancedAgentLoop(AgentEvents):
 
                 # Preserve bounded partial output on failures, not just the
                 # error string (shell timeouts and non-zero exits carry it).
+                from unboundcode.redaction import redact_context
+
                 content = result.output if result.success else f"Error: {result.error}"
                 if not result.success and result.output:
                     content += f"\n\n{result.output}"
+                content = redact_context(content)
                 tool_msg = Message(
                     role="tool",
                     content=content,
