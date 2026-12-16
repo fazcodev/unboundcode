@@ -256,3 +256,50 @@ def test_renderer_creates_one_segment_per_run() -> None:
     assert fake.order == ["think-1", "think-2"]
     assert fake.segments["think-1"] == "first run"
     assert fake.segments["think-2"] == "second run"
+
+
+def test_renderer_reveals_thinking_words_gradually(monkeypatch) -> None:
+    import unboundcode.agent.terminal_events as terminal_events
+
+    monkeypatch.setattr(terminal_events, "STREAM_WORD_SECONDS", 0.01)
+
+    class FakeFrame:
+        def __init__(self) -> None:
+            self.active = True
+            self.segments: dict[str, str] = {}
+            self.seq = 0
+
+        def begin_thinking_segment(self) -> str:
+            self.seq += 1
+            seg_id = f"think-{self.seq}"
+            self.segments[seg_id] = ""
+            return seg_id
+
+        def update_thinking_segment(self, seg_id: str, text: str) -> None:
+            self.segments[seg_id] = text
+
+        def end_thinking_segment(self, seg_id: str) -> None:
+            pass
+
+    async def scenario() -> tuple[FakeFrame, str, str]:
+        console = Console(file=StringIO(), width=100, force_terminal=True)
+        renderer = TerminalEventRenderer(console, status=lambda _t: None)
+        renderer.begin_turn()
+        fake = FakeFrame()
+        renderer._frame = lambda: fake  # type: ignore[method-assign]
+        full = "one two three four five six seven eight"
+
+        await renderer({"type": "thinking_start"})
+        await renderer({"type": "thinking_delta", "text": full})
+        first = fake.segments["think-1"]
+        await asyncio.sleep(0.02)
+        partial = fake.segments["think-1"]
+        await renderer({"type": "thinking_end"})
+        await renderer.end_turn()
+        assert fake.segments["think-1"] == full
+        return fake, first, partial
+
+    _fake, first, partial = asyncio.run(scenario())
+    assert first == "one "
+    assert partial.startswith(first)
+    assert len(first) < len(partial) < len("one two three four five six seven eight")

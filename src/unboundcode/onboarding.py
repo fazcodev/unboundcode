@@ -907,6 +907,7 @@ def load_config() -> dict[str, Any]:
     if not isinstance(data, dict):
         return {}
     migrated = False
+    migration_failed = False
     providers = data.get("providers")
     if isinstance(providers, dict):
         for name, entry in list(providers.items()):
@@ -915,6 +916,7 @@ def load_config() -> dict[str, Any]:
             try:
                 save_credential(str(name), str(entry["api_key"]))
             except Exception as error:  # noqa: BLE001 - keep the key in memory
+                migration_failed = True
                 print(f"Could not move the {name} API key out of config.yaml: {error}")
                 continue
             entry.pop("api_key", None)
@@ -923,7 +925,8 @@ def load_config() -> dict[str, Any]:
                 f"Moved the {name} API key from config.yaml to "
                 f"{get_credentials_path()}."
             )
-    if migrated:
+    # N4: a failed write keeps its key in config.yaml; do not save a stripped copy.
+    if migrated and not migration_failed:
         save_config(data)
     return data
 

@@ -264,19 +264,42 @@ def authenticate_websocket(websocket: Any) -> Session | None:
     if not _loopback_hostname(host):
         return None
     headers = getattr(websocket, "headers", {}) or {}
-    if not host_allowed(str(headers.get("host", "") or "")):
+    # N7: a forwarded/tunneled WebSocket must not reach the dashboard route.
+    for name in (
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "forwarded",
+        "cf-connecting-ip",
+        "cf-ray",
+        "true-client-ip",
+    ):
+        if headers.get(name):
+            return None
+    host_header = str(headers.get("host", "") or "").strip().lower()
+    if not host_allowed(host_header):
         return None
     origin = str(headers.get("origin", "") or "").strip()
-    host_header = str(headers.get("host", "") or "").strip().lower()
     authorization = str(headers.get("authorization", "") or "")
-    # N5: accept only the exact dashboard origin (or the local dev proxy).
+    # N5: accept only the exact canonical dashboard origin. The Next.js dev
+    # origin is accepted only on an explicitly dev server.
     if origin:
-        parsed = urlparse(origin)
-        allowed = False
-        if parsed.scheme in ("http", "https") and parsed.netloc.lower() == host_header:
-            allowed = True
-        if origin.rstrip("/").lower() == "http://localhost:3000":
-            allowed = True
+        host_name, host_port = split_host(host_header)
+        scope = getattr(websocket, "scope", {}) or {}
+        server = scope.get("server")
+        if host_port is None and server and len(server) > 1:
+            host_port = int(server[1])
+        expected = f"http://127.0.0.1:{host_port}" if host_port else ""
+        normalized = origin.rstrip("/").lower()
+        allowed = bool(
+            expected
+            and host_name == "127.0.0.1"
+            and normalized == expected
+        )
+        if not allowed:
+            app = getattr(websocket, "app", None)
+            dev = bool(getattr(getattr(app, "state", None), "dev", False))
+            allowed = dev and normalized == "http://localhost:3000"
         if not allowed:
             return None
     elif not authorization.lower().startswith("bearer "):

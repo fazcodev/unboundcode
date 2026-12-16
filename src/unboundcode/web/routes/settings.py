@@ -331,8 +331,9 @@ async def delete_api_key(
 
     if provider in credentials:
         del credentials[provider]
-        with open(creds_path, "w") as f:
-            yaml.dump(credentials, f, default_flow_style=False)
+        from unboundcode.auth.file_security import write_secret_file
+
+        write_secret_file(creds_path, yaml.dump(credentials, default_flow_style=False))
         return {"success": True, "message": f"API key for {provider} deleted"}
 
     raise HTTPException(
@@ -357,7 +358,9 @@ async def get_hooks():
             "exists": True,
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        from unboundcode.memstore.secrets import redact
+
+        raise HTTPException(status_code=500, detail=redact(str(e)))
 
 
 @router.get("/settings/skills")

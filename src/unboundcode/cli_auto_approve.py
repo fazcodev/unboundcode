@@ -96,6 +96,34 @@ def restore_auto_approve(agent: Any) -> bool:
     return enabled
 
 
+def _log_auto_approve_toggle(agent: Any, enabled: bool, source: str) -> None:
+    """M1: write auto-approve toggles to the audit log immediately."""
+
+    log = getattr(agent, "audit_log", None)
+    if log is None:
+        gate = getattr(agent, "permission_gate", None)
+        log = getattr(gate, "audit_log", None)
+    if log is None:
+        return
+    try:
+        from unboundcode.auth.audit import AuditEvent, AuditEventType
+
+        event = AuditEvent(
+            event_type=AuditEventType.PERMISSION_GRANTED,
+            session_id=str(getattr(agent, "conversation_id", "") or ""),
+            tool_name="auto_approve",
+            data={"enabled": bool(enabled), "source": str(source)},
+            risk_level="high" if enabled else "low",
+        )
+        log_now = getattr(log, "log_now", None)
+        if callable(log_now):
+            log_now(event)
+        else:
+            log.log(event)
+    except Exception:  # noqa: BLE001 - audit must not block the switch
+        pass
+
+
 def ask_resume_auto_approve(agent: Any, output: Console) -> bool:
     """H4: ask once (default No) when a resumed session had auto-approve on."""
 
@@ -116,6 +144,7 @@ def ask_resume_auto_approve(agent: Any, output: Console) -> bool:
     enabled = str(answer).strip().casefold() in {"y", "yes"}
     context.auto_approve_ask = enabled
     persist_auto_approve(agent, enabled)
+    _log_auto_approve_toggle(agent, enabled, "resume")
     if enabled:
         output.print(_warning_panel())
     else:
@@ -192,6 +221,7 @@ def handle_auto_approve_command(
     enabled = not context.auto_approve_ask if requested is None else requested
     context.auto_approve_ask = enabled
     persist_auto_approve(agent, enabled)
+    _log_auto_approve_toggle(agent, enabled, "command")
     if enabled:
         output.print(_warning_panel())
         output.print("[yellow]Turn it off with /auto-approve off.[/yellow]")

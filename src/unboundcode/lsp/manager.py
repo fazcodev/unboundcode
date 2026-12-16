@@ -539,7 +539,7 @@ def get_manager() -> LspManager:
                 enforce_trust=True,
             )
         except Exception:  # noqa: BLE001 - diagnostics are optional
-            _manager = LspManager()
+            _manager = LspManager(enforce_trust=True)
     return _manager
 
 

@@ -1867,14 +1867,21 @@ class Messenger:
         is_group = chat_type in ("group", "supergroup") or (
             platform == Platform.TELEGRAM and str(chat_id).startswith("-")
         )
-        if sender_id and not is_group and sender_id != chat_id:
+        # H5: Telegram and WhatsApp private chats require sender == chat;
+        # a group pairing requires the pairer's exact sender id.
+        if platform in (Platform.TELEGRAM, Platform.WHATSAPP):
+            if not str(sender_id or ""):
+                return False
+            if not is_group and str(sender_id) != str(chat_id):
+                return False
+        elif sender_id and not is_group and str(sender_id) != str(chat_id):
             return False
         if self.pairing_full(platform, chat_id):
             return False
         if not consume_pair_code(code):
             return False
         self.register_chat(platform, chat_id)
-        if sender_id and is_group:
+        if is_group and sender_id:
             self._reload_authorization()
             key = f"{platform.value}:{chat_id}"
             self._allowed_senders.setdefault(key, set()).add(str(sender_id))
@@ -2363,7 +2370,10 @@ class Messenger:
         for key in list(self._daemon_approvals):
             if float(self._daemon_approvals[key].get("expires", 0)) <= now:
                 self._daemon_approvals.pop(key, None)
+        # Keep approval codes unique among still-pending prompts on this chat.
         code = secrets.token_hex(2)
+        while code in self._daemon_approvals:
+            code = secrets.token_hex(2)
         state: dict[str, Any] = {
             "platform": str(platform),
             "chat_id": str(chat_id),
@@ -2426,24 +2436,6 @@ class Messenger:
         from unboundcode.messaging_attach import attachment_for_chat
 
         if attachment_for_chat(msg.platform, msg.chat_id) is not None:
-            return None
-
-        # C2: a reply to a daemon approval question stops here, not the model.
-        approval = re.fullmatch(r"(?i)(yes|no)\s+([0-9a-f]{4})", text)
-        if approval:
-            decided = self.resolve_daemon_approval(
-                msg.platform.value,
-                msg.chat_id,
-                approval.group(1).upper() == "YES",
-                approval.group(2).lower(),
-            )
-            if decided is not None:
-                return "\u2705 Approved." if decided else "\u274c Denied."
-            await self.send(
-                "That approval code is unknown or already answered.",
-                platform=msg.platform,
-                chat_id=msg.chat_id,
-            )
             return None
 
         from unboundcode.config import get_settings
@@ -2556,12 +2548,33 @@ class Messenger:
             if msg.sender_id not in self.allowed_senders(msg.platform, msg.chat_id):
                 return "⛔ You are not an allowed member of this group chat."
         elif msg.platform in (Platform.TELEGRAM, Platform.WHATSAPP):
-            if msg.sender_id and msg.chat_id and msg.sender_id != msg.chat_id:
+            if not msg.sender_id or not msg.chat_id or msg.sender_id != msg.chat_id:
                 return "⛔ Sender does not match this private chat."
+
+        # C2: a reply to a daemon approval question stops here, after the chat
+        # and sender checks, not before them. A group member outside the
+        # allowlist can never approve a command.
+        approval = re.fullmatch(r"(?i)(yes|no)\s+([0-9a-f]{4})", text)
+        if approval:
+            decided = self.resolve_daemon_approval(
+                msg.platform.value,
+                msg.chat_id,
+                approval.group(1).upper() == "YES",
+                approval.group(2).lower(),
+            )
+            if decided is not None:
+                return "\u2705 Approved." if decided else "\u274c Denied."
+            await self.send(
+                "That approval code is unknown or already answered.",
+                platform=msg.platform,
+                chat_id=msg.chat_id,
+            )
+            return None
 
         if text.startswith("/allow-user") or text.startswith("/unallow-user"):
             if not is_group:
                 return "This command is only for group chats."
+            self._reload_authorization()
             key = f"{msg.platform.value}:{msg.chat_id}"
             if self._chat_pairers.get(key) != msg.sender_id:
                 return "⛔ Only the person who paired this group can change allowed users."
@@ -2821,7 +2834,9 @@ class Messenger:
         )
 
     async def process_and_reply(self, msg: IncomingMessage) -> None:
-        """Handle an incoming message and send the reply back."""
+        """Handle an incoming message and send the reply back (M8 redacted)."""
+        from unboundcode.memstore.secrets import redact
+
         response = await self.handle_incoming(msg)
         if response:
             adapter = self.adapters.get(msg.platform)
@@ -2829,7 +2844,7 @@ class Messenger:
                 await adapter.send(OutgoingMessage(
                     platform=msg.platform,
                     chat_id=msg.chat_id,
-                    text=response,
+                    text=redact(response),
                     reply_to_message_id=msg.message_id,
                 ))
 
@@ -2969,8 +2984,10 @@ class TelegramChatHandler:
             messages.append(Message(role=h["role"], content=h["content"]))
 
         try:
+            from unboundcode.redaction import redact_messages_for_model
+
             response = await provider.chat(
-                messages=messages,
+                messages=redact_messages_for_model(messages),
                 temperature=0.7,
             )
             reply = response.content or "I couldn't generate a response."
@@ -2981,11 +2998,14 @@ class TelegramChatHandler:
 
             return reply
         except Exception as e:
-            logger.error(f"LLM chat error: {e}")
+            from unboundcode.memstore.secrets import redact
+
+            safe_error = redact(str(e))
+            logger.error(f"LLM chat error: {safe_error}")
             # Remove the failed user message from history
             if history and history[-1]["role"] == "user":
                 history.pop()
-            return f"⚠️ LLM error: {e}\n\nYou can still use /task, /status, /help commands."
+            return f"⚠️ LLM error: {safe_error}\n\nYou can still use /task, /status, /help commands."
 
     def clear_history(self, chat_id: str) -> None:
         """Clear conversation history for a chat."""

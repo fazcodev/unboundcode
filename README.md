@@ -5,7 +5,8 @@
 
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11+-blue.svg)](pyproject.toml)
-[![Version](https://img.shields.io/badge/version-0.6.0-green.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.7.0-green.svg)](pyproject.toml)
+[![CI](https://github.com/fazcodev/unboundcode/actions/workflows/tools.yml/badge.svg)](https://github.com/fazcodev/unboundcode/actions/workflows/tools.yml)
 
 UnboundCode is a fully autonomous **AI coding agent** that runs on your machine. It connects to **any LLM** (Gemini, OpenAI, Claude, DeepSeek, Ollama, 100+ via LiteLLM), comes with a **web dashboard**, **smart routing**, **typed memory**, **proactive behaviors**, **messaging integrations**, and a **multi-agent swarm** — all open source.
 
@@ -764,6 +765,30 @@ export ANTHROPIC_API_KEY="your-key"
 │  LiteLLM (100+ Model Providers)                               │
 └───────────────────────────────────────────────────────────────┘
 ```
+
+### How it works
+
+A chat turn flows through the agent loop in `src/unboundcode/agent/`:
+
+1. **Context assembly** — the loop builds the prompt from the session
+   transcript, retrieved memory (typed, salience-scored; see
+   [Memory Architecture](UNBOUNDCODE-MEMORY-ARCHITECTURE.md)), and project
+   discovery, pruning/compaction keeping it inside the model's window.
+2. **Routing** — the smart router picks (or sticks to) a provider/model via
+   LiteLLM; manual `/model` and `/provider` picks are per-session and never
+   rewrite your global config.
+3. **Tool execution under a permission gate** — every tool call passes the
+   capability gate in `auth/`: reads are free, writes/shell need approval,
+   and anything arriving over chat (Telegram/WhatsApp/webhook) runs under a
+   scoped profile with secret redaction and YES/NO approvals.
+4. **Persistence** — turns append to a crash-safe JSONL session store;
+   memory extraction runs incrementally in the background.
+
+The same loop is driven three ways: the interactive CLI (with a queued-prompt
+dock for typing while a turn runs), the FastAPI web dashboard, and the
+autonomous daemon/swarm. Each interactive session gets an isolated git
+worktree; changes merge back to your checkout through a three-way merge that
+refuses to apply on conflict.
 
 ---
 

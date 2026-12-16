@@ -51,6 +51,8 @@ class PermissionsConfig(BaseModel):
     bash_execute: str = "ask"
     web_fetch: str = "auto"
     mcp_tools: str = "ask"
+    # Ordinary git actions. Push always asks unless this is "deny" (H4/N13).
+    git: str = "auto"
 
 
 def project_key(path: str | Path) -> str:
@@ -543,6 +545,7 @@ def load_config() -> Settings:
         with open(config_path) as f:
             config_data = yaml.safe_load(f) or {}
         migrated = False
+        migration_failed = False
         providers = config_data.get("providers")
         if isinstance(providers, dict):
             from unboundcode.onboarding import get_credentials_path, save_credential
@@ -553,6 +556,7 @@ def load_config() -> Settings:
                 try:
                     save_credential(str(name), str(entry["api_key"]))
                 except Exception as error:  # noqa: BLE001 - keep the key in memory
+                    migration_failed = True
                     print(f"Could not move the {name} API key out of config.yaml: {error}")
                     continue
                 entry.pop("api_key", None)
@@ -562,7 +566,9 @@ def load_config() -> Settings:
                     f"{get_credentials_path()}."
                 )
         settings = Settings(**config_data)
-        if migrated:
+        # N4: if any credential write failed, never rewrite config.yaml: the
+        # save strips api_key fields and would lose the key that stayed behind.
+        if migrated and not migration_failed:
             try:
                 save_config(settings)
             except Exception:  # noqa: BLE001 - migration still works in memory
@@ -578,11 +584,9 @@ def save_config(settings: Settings, path: Path | None = None) -> None:
     The config can hold provider settings and references to credentials, so
     it is written owner-only (0600 / owner-only DACL) like the auth blobs.
     """
-    from unboundcode.auth.file_security import restrict_dir_to_owner, restrict_to_owner
+    from unboundcode.auth.file_security import write_secret_file
 
     config_path = path or get_config_path()
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    restrict_dir_to_owner(config_path.parent)
 
     # Convert to dict, excluding defaults. mode="json" serializes Path
     # fields to strings; the default mode left raw WindowsPath objects that
@@ -595,12 +599,7 @@ def save_config(settings: Settings, path: Path | None = None) -> None:
             if isinstance(entry, dict):
                 entry.pop("api_key", None)
 
-    temporary = config_path.with_name(f"{config_path.name}.tmp")
-    with open(temporary, "w") as f:
-        yaml.dump(config_data, f, default_flow_style=False)
-    restrict_to_owner(temporary)
-    temporary.replace(config_path)
-    restrict_to_owner(config_path)
+    write_secret_file(config_path, yaml.dump(config_data, default_flow_style=False))
 
 
 # Global settings instance

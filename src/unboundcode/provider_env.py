@@ -114,6 +114,7 @@ ALLOWED_PROCESS_ENV = (
     "TMP",
     "TMPDIR",
     "TERM",
+    "LANG",
     "SYSTEMROOT",
     "WINDIR",
     "COMSPEC",
@@ -134,6 +135,13 @@ ALLOWED_PROCESS_ENV = (
     "PYTHONPATH",
     "NODE_PATH",
 )
+
+
+# Process-only trust switches must not be inherited by model-started children.
+_NON_CHILD_ENV = frozenset({
+    "UNBOUNDCODE_TRUST_FOLDER",
+    "UNBOUNDCODE_TRUST_PROJECT_HOOKS",
+})
 
 
 def is_secret_env_name(name: str) -> bool:
@@ -163,14 +171,20 @@ def scrubbed_env(
     source = dict(os.environ if base is None else base)
     env = dict(source)
     for name, value in list(env.items()):
-        if is_secret_env_name(name) or (isinstance(value, str) and _has_secret_url(value)):
+        if (
+            name in _NON_CHILD_ENV
+            or is_secret_env_name(name)
+            or (isinstance(value, str) and _has_secret_url(value))
+        ):
             env.pop(name, None)
     blocked = provider_env_vars()
     for key, value in (extra or {}).items():
-        if key in blocked:
+        if key in blocked or key in _NON_CHILD_ENV:
             continue
         env[key] = value
     for name in allow:
+        if name in _NON_CHILD_ENV:
+            continue
         if name in source and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
             env[name] = source[name]
     return env
@@ -210,7 +224,7 @@ def process_env(
             env[key] = value
     blocked = provider_env_vars()
     for key, value in (extra or {}).items():
-        if key in blocked:
+        if key in blocked or key in _NON_CHILD_ENV:
             continue
         env[key] = value
     return env

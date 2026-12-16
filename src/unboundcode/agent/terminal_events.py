@@ -20,6 +20,26 @@ SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 TYPING_HOLD = 4
 TICK_SECONDS = 0.09
 _ANIMATION_WIDTH = max(len(word) for word in THINKING_WORDS) + TYPING_HOLD
+# Cadence for revealing streamed reasoning a word at a time. Providers often
+# deliver a whole sentence in one SSE chunk; revealing one word per tick keeps
+# the inline thinking block moving smoothly instead of jumping by sentences.
+STREAM_WORD_SECONDS = 0.045
+
+
+def _next_stream_unit_end(text: str, start: int) -> int:
+    """End index of the next word (with its trailing whitespace) in text."""
+
+    length = len(text)
+    if start >= length:
+        return length
+    index = start
+    while index < length and text[index].isspace():
+        index += 1
+    while index < length and not text[index].isspace():
+        index += 1
+    while index < length and text[index].isspace():
+        index += 1
+    return max(start + 1, index)
 
 
 def thinking_frame(tick: int) -> str:
@@ -97,6 +117,10 @@ class TerminalEventRenderer:
         # becomes its own collapsible block in the transcript flow.
         self._segment_id: str | None = None
         self._segment_text = ""
+        # How much of the segment target the inline box shows so far, and
+        # the timer that keeps revealing the rest word by word.
+        self._segment_shown = 0
+        self._segment_reveal_timer: asyncio.TimerHandle | None = None
 
     def set_status_sink(self, status: Callable[[str], None] | None) -> None:
         """Route the animation to the surface that owns the bottom line."""
@@ -125,26 +149,83 @@ class TerminalEventRenderer:
             return
         self._segment_id = frame.begin_thinking_segment()
         self._segment_text = ""
+        self._segment_shown = 0
         # The inline segment is the live thinking block. Clear the dock's
         # preview so the same text is not shown in two places.
         if self._reasoning_sink is not None:
             self._reasoning_sink("")
+
+    def _cancel_segment_reveal(self) -> None:
+        timer, self._segment_reveal_timer = self._segment_reveal_timer, None
+        if timer is not None:
+            timer.cancel()
+
+    def _advance_segment_reveal(self, units: int = 1) -> bool:
+        text = self._segment_text
+        if self._segment_shown >= len(text):
+            return False
+        shown = self._segment_shown
+        for _ in range(max(1, units)):
+            if shown >= len(text):
+                break
+            shown = _next_stream_unit_end(text, shown)
+        if shown == self._segment_shown:
+            return False
+        self._segment_shown = shown
+        return True
+
+    def _schedule_segment_reveal(self) -> None:
+        if self._segment_id is None or self._segment_reveal_timer is not None:
+            return
+        if self._segment_shown >= len(self._segment_text):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._segment_reveal_timer = loop.call_later(
+            STREAM_WORD_SECONDS, self._tick_segment_reveal
+        )
+
+    def _tick_segment_reveal(self) -> None:
+        self._segment_reveal_timer = None
+        if self._segment_id is None:
+            return
+        remaining = len(self._segment_text) - self._segment_shown
+        if remaining <= 0:
+            return
+        # Keep up when a provider buffers a large sentence, while still
+        # revealing a visible run of words instead of a sudden jump.
+        units = min(6, 1 + remaining // 160)
+        self._advance_segment_reveal(units)
+        self._update_segment()
+        if self._segment_shown < len(self._segment_text):
+            self._schedule_segment_reveal()
 
     def _update_segment(self) -> None:
         if self._segment_id is None:
             return
         frame = self._frame()
         if frame is not None:
-            frame.update_thinking_segment(self._segment_id, self._segment_text)
+            frame.update_thinking_segment(
+                self._segment_id, self._segment_text[: self._segment_shown]
+            )
 
     def _freeze_segment(self) -> None:
         if self._segment_id is None:
             return
+        self._cancel_segment_reveal()
+        if self._segment_shown < len(self._segment_text):
+            # The run is ending: show the complete text before freezing it so
+            # collapsing/expanding always acts on the whole reasoning block.
+            self._segment_shown = len(self._segment_text)
+            self._update_segment()
         frame = self._frame()
         if frame is not None:
             frame.end_thinking_segment(self._segment_id)
         self._segment_id = None
         self._segment_text = ""
+        self._segment_shown = 0
 
     def begin_turn(self) -> None:
         """Keep the status row animating until the whole turn is answered."""
@@ -265,12 +346,16 @@ class TerminalEventRenderer:
             if self._segment_id is None:
                 self._begin_segment()
             self._segment_text += text
-            self._update_segment()
-            # The inline transcript segment owns this run. Do not mirror the
-            # same text into the dock box, which has a second toggle state.
+            # The inline transcript segment owns this run. Reveal its text a
+            # word at a time so batched chunks still look like streaming; do
+            # not mirror it into the dock box, which has its own toggle state.
             if self._segment_id is not None:
+                self._advance_segment_reveal()
+                self._update_segment()
+                self._schedule_segment_reveal()
                 self._reasoning_open = True
                 return
+            self._update_segment()
             if self._reasoning_sink is not None:
                 if self._turn_active:
                     self._turn_reasoning += text

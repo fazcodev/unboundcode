@@ -183,7 +183,7 @@ def describe_tool_call(name: str, arguments: Any) -> dict[str, Any]:
             except Exception:  # noqa: BLE001 - display must still work
                 provider_names = frozenset()
             labels = []
-            for raw_name in requested_env[:10]:
+            for raw_name in requested_env:
                 env_name = str(raw_name)
                 if env_name in provider_names:
                     labels.append(f"{env_name} (AI provider key)")
@@ -226,6 +226,17 @@ def describe_tool_call(name: str, arguments: Any) -> dict[str, Any]:
         display["diff"] = rows
         display["diff_added"] = added
         display["diff_removed"] = removed
+    elif name == "file_delete":
+        path = _text(args.get("path")) or _text(args.get("source"))
+        display.update(
+            title="Delete file",
+            detail=f"{path} (moved to trash; items older than 30 days are purged)"
+            if path
+            else "moved to trash; items older than 30 days are purged",
+            code=path,
+            language="path",
+            kind="file",
+        )
     elif name == "file_glob":
         pattern = _text(args.get("pattern"))
         display.update(
@@ -591,6 +602,13 @@ class AgentEvents:
         content = getattr(response, "content", None)
         return not (isinstance(content, str) and content.strip())
 
+    def _model_messages(self) -> list[Any]:
+        """Model-facing copy with high-confidence vendor secrets redacted (H6)."""
+
+        from unboundcode.redaction import redact_messages_for_model
+
+        return redact_messages_for_model(self.messages)
+
     async def _request_completion_once(self, tool_definitions: list[Any], console: Any) -> Any:
         """Get one model response, streaming reasoning when a listener is set."""
 
@@ -598,7 +616,7 @@ class AgentEvents:
         if self._event_handler is None or not callable(stream):
             console.print("[dim]Thinking...[/dim]")
             return await self.provider.chat(
-                messages=self.messages, tools=tool_definitions
+                messages=self._model_messages(), tools=tool_definitions
             )
 
         await self._emit("thinking_start")
@@ -608,7 +626,7 @@ class AgentEvents:
             response = None
             try:
                 async for event in stream(
-                    messages=self.messages, tools=tool_definitions
+                    messages=self._model_messages(), tools=tool_definitions
                 ):
                     kind = event.get("type")
                     if kind == "reasoning_delta":
@@ -627,7 +645,7 @@ class AgentEvents:
                 saw_reasoning = False
                 saw_content = False
                 response = await self.provider.chat(
-                    messages=self.messages, tools=tool_definitions
+                    messages=self._model_messages(), tools=tool_definitions
                 )
             if response is None:
                 # The stream ended without a final response; its partial
@@ -637,7 +655,7 @@ class AgentEvents:
                 saw_reasoning = False
                 saw_content = False
                 response = await self.provider.chat(
-                    messages=self.messages, tools=tool_definitions
+                    messages=self._model_messages(), tools=tool_definitions
                 )
             # A provider that cannot stream (or fell back) has no deltas on
             # screen yet, so publish the whole answer once instead.

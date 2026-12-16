@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, Sequence
 
+from rich.cells import cell_len
 from rich.console import Console, Group
 from rich.live import Live
 from rich.panel import Panel
@@ -35,6 +37,14 @@ from unboundcode.agent.path_complete import (
     mention_suggestions,
     render_mention_panel,
 )
+from unboundcode.agent.prompt_attachment import (
+    PromptAttachment,
+    attachment_summary,
+    create_attachment,
+    expand_attachments,
+    prune_attachments,
+    should_attach,
+)
 from unboundcode.agent.prompt_history import PromptHistory
 from unboundcode.agent.terminal_clipboard import copy_text
 from unboundcode.agent.terminal_edit import (
@@ -47,13 +57,18 @@ from unboundcode.agent.terminal_frame import TerminalFrame, ensure_frame, get_fr
 from unboundcode.agent.terminal_keys import KeyReader, MouseEvent, PasteEvent
 from unboundcode.agent.terminal_screen import ScreenSelection
 from unboundcode.agent.terminal_text import (
+    TAB_SIZE,
+    LayoutRow,
     block_row,
-    caret_cell,
+    box_row,
     caret_row_count,
     index_at_cell,
-    layout_rows,
+    layout_text,
+    locate_row,
     move_caret_row,
-    window_top,
+    scrollbar_marks,
+    scrollbar_top_for_row,
+    sticky_top,
 )
 from unboundcode.agent.transcript_view import HistoryViewer, has_conversation
 from unboundcode.cli_help import SESSION_COMMANDS
@@ -64,6 +79,14 @@ PROMPT_PREFIX_CELLS = len(PROMPT_PREFIX)
 CARET_GLYPH = "▌"
 # A long prompt scrolls inside this many rows; the window follows the caret.
 PROMPT_MAX_ROWS = 6
+# One wheel notch scrolls this many display rows.
+WHEEL_SCROLL_ROWS = 3
+# Hold a drag past the box this often to auto-scroll one row.
+DRAG_SCROLL_SECONDS = 0.05
+# Inner box width is console width minus border and horizontal padding.
+BOX_CHROME = 4
+# Right gutter inside the box: one margin cell plus the scrollbar cell.
+SCROLLBAR_GUTTER = 2
 
 
 @dataclass(frozen=True)
@@ -146,6 +169,11 @@ def suggestions_for(text: str) -> list[CommandSpec]:
 class PromptState:
     text: str = ""
     caret: int = 0
+    # First visible wrapped row. ``None`` follows the caret; wheel
+    # scrolling sets an explicit top so the view can move on its own.
+    view_top: int | None = None
+    # Large pastes kept in a small text file and shown as chips below.
+    attachments: tuple[PromptAttachment, ...] = ()
     selected: int = 0
     # True only after the user moved the highlight with an arrow key. Enter
     # on a bare "/" must not fire whichever command happens to be first.
@@ -181,11 +209,19 @@ def _clamp_selection(state: PromptState) -> PromptState:
     return state
 
 
-def _edited(state: PromptState, text: str, caret: int) -> PromptState:
+def _edited(
+    state: PromptState,
+    text: str,
+    caret: int,
+    *,
+    attachments: tuple[PromptAttachment, ...] | None = None,
+) -> PromptState:
+    kept = state.attachments if attachments is None else attachments
     return replace(
         state,
         text=text,
         caret=max(0, min(len(text), caret)),
+        attachments=prune_attachments(text, kept),
         selected=0,
         navigated=False,
         dismissed=False,
@@ -211,31 +247,47 @@ def _moved(state: PromptState, caret: int) -> PromptState:
     )
 
 
+def _content_width(width: int) -> int:
+    """Width available inside the bordered box (padding included)."""
+
+    return max(16, width - BOX_CHROME)
+
+
 def _inner_width(width: int) -> int:
-    """Usable text width inside the bordered prompt box (border + padding).
+    """Backward-compatible alias for the box content width."""
 
-    One spare cell beyond border+padding: the caret glyph is inserted into
-    the rendered row, and without the spare a full row wraps an extra line
-    whenever the caret lands at a wrap boundary — resizing the box by a row
-    mid-scroll (the flakiness this fixed-height box exists to prevent).
-    """
-
-    return max(8, width - 5)
+    return _content_width(width)
 
 
-def _prompt_layout(
-    state: PromptState, width: int
-) -> tuple[list[Text], int]:
-    """Painted prompt rows and the first one the window shows.
+def _text_budget(width: int) -> int:
+    """Text-only wrap budget: content width minus prefix and scrollbar."""
 
-    Rows come from the cached arithmetic layout (one wrap pass per text),
-    not a fresh Rich render of the whole draft: a large paste used to cost
-    a full render per keypress. Only the visible window is styled here;
-    callers slice ``rows[top:last]`` themselves.
-    """
+    return max(
+        8,
+        _content_width(width)
+        - SCROLLBAR_GUTTER
+        - PROMPT_PREFIX_CELLS
+        - 1,
+    )
 
-    rows, top = _visible_prompt_rows(state, width)
-    return rows, top
+
+def _caret_index(rows: tuple[LayoutRow, ...], caret: int) -> int:
+    return locate_row(rows, caret)[0]
+
+
+def _resolved_top(
+    state: PromptState,
+    rows: tuple[LayoutRow, ...],
+    caret_row: int,
+    width: int,
+) -> int:
+    """Window top: explicit when scrolled, otherwise follows the caret."""
+
+    total = len(rows)
+    max_top = max(0, total - PROMPT_MAX_ROWS)
+    if state.view_top is None:
+        return max(0, min(caret_row - PROMPT_MAX_ROWS + 1, max_top))
+    return max(0, min(state.view_top, max_top))
 
 
 def _visible_prompt_rows(
@@ -243,80 +295,69 @@ def _visible_prompt_rows(
 ) -> tuple[list[Text], int]:
     """Styled visible rows (at most ``PROMPT_MAX_ROWS``) and window top."""
 
-    inner = _inner_width(width)
-    plain_rows, offsets = layout_rows(state.text, PROMPT_PREFIX, inner)
+    budget = _text_budget(width)
+    rows = layout_text(state.text, budget)
     caret = max(0, min(len(state.text), state.caret))
-    row = caret_cell(state.text, caret, prefix=PROMPT_PREFIX, width=inner)[0]
-    top = window_top(row, len(plain_rows), PROMPT_MAX_ROWS)
-    last = min(len(plain_rows), top + PROMPT_MAX_ROWS)
+    caret_row = _caret_index(rows, caret)
+    top = _resolved_top(state, rows, caret_row, width)
+    last = min(len(rows), top + PROMPT_MAX_ROWS)
     visible = [
-        _styled_row(state, plain_rows[i], offsets[i], is_caret_row=(i == row))
-        for i in range(top, last)
+        _styled_row(
+            state,
+            rows[index],
+            row_index=index,
+            is_caret_row=(index == caret_row),
+        )
+        for index in range(top, last)
     ]
     return visible, top
 
 
 def _styled_row(
-    state: PromptState, plain: str, start: int, *, is_caret_row: bool
+    state: PromptState,
+    source: LayoutRow,
+    *,
+    row_index: int,
+    is_caret_row: bool,
 ) -> Text:
-    """One wrapped row with prefix/caret/selection styling applied.
-
-    ``start`` is the row's offset into ``PROMPT_PREFIX + text``. Only the
-    visible slice is built, so rendering stays O(window) for any draft size.
-    """
+    """One wrapped row with prefix/caret/selection styling applied."""
 
     row = Text()
     text = state.text
-    prefix_len = len(PROMPT_PREFIX)
-    # Combined offsets -> text offsets (the prefix occupies the head).
-    row_start = start - prefix_len
-    row_end = row_start + len(plain)
+    if row_index == 0:
+        row.append(PROMPT_PREFIX[:3], style="bold")
+        if len(PROMPT_PREFIX) > 3:
+            row.append(PROMPT_PREFIX[3:], style="dim")
+    else:
+        row.append(" " * PROMPT_PREFIX_CELLS)
     caret = max(0, min(len(text), state.caret))
     selection = state.selection
-    # Prefix portion (first row only, when the window starts at the top).
-    if start < prefix_len:
-        head = plain[: prefix_len - start]
-        row.append(head[:2], style="bold")
-        if len(head) > 2:
-            row.append(head[2:], style="dim")
-    seg_start = max(row_start, 0)
-    seg_end = min(row_end, len(text))
-    if seg_end <= seg_start:
-        if is_caret_row and selection is None:
-            row.append(CARET_GLYPH, style="reverse")
-        return row
-    if selection is None:
-        if is_caret_row and seg_start <= caret <= seg_end:
-            if caret > seg_start:
-                row.append(text[seg_start:caret])
-            row.append(CARET_GLYPH, style="reverse")
-            if caret < seg_end:
-                row.append(text[caret:seg_end])
-        else:
-            row.append(text[seg_start:seg_end])
-        return row
-    sel_start, sel_end = selection
-    caret_glyph = "▏"
-    segments = (
-        (seg_start, max(seg_start, sel_start), ""),
-        (max(seg_start, sel_start), min(seg_end, sel_end), "reverse"),
-        (min(seg_end, sel_end), seg_end, ""),
-    )
+    sel_start, sel_end = selection if selection is not None else (-1, -1)
+    column = source.col
+    caret_style = "reverse" if selection is None else "bold"
+    caret_glyph = CARET_GLYPH if selection is None else "▏"
     inserted = False
-    for left, right, style in segments:
-        if left > right:
-            continue
-        if not inserted and is_caret_row and left <= caret <= right:
-            if caret > left:
-                row.append(text[left:caret], style=style)
-            row.append(caret_glyph, style="bold")
-            if caret < right:
-                row.append(text[caret:right], style=style)
+    for raw in range(source.start, source.end):
+        if is_caret_row and not inserted and caret == raw:
+            row.append(caret_glyph, style=caret_style)
             inserted = True
+        char = text[raw]
+        if char == "\t":
+            span = TAB_SIZE - (column % TAB_SIZE)
+            display = " " * span
         else:
-            row.append(text[left:right], style=style)
-    if is_caret_row and not inserted:
-        row.append(caret_glyph, style="bold")
+            span = cell_len(char) or 1
+            display = char
+        style = (
+            "reverse"
+            if selection is not None and sel_start <= raw < sel_end
+            else ""
+        )
+        if display:
+            row.append(display, style=style)
+        column += span
+    if is_caret_row and not inserted and caret == source.end:
+        row.append(caret_glyph, style=caret_style)
     return row
 
 
@@ -325,28 +366,66 @@ def _prompt_rows(state: PromptState, width: int) -> int:
     return len(rows)
 
 
+def _prompt_layout(
+    state: PromptState, width: int
+) -> tuple[list[Text], int]:
+    return _visible_prompt_rows(state, width)
+
+
 def _prompt_block_geometry(
     state: PromptState, width: int
 ) -> tuple[int, int]:
-    """(lead, visible) input-row span inside the painted prompt block.
+    """(lead, visible) input-row span inside the painted prompt block."""
 
-    The bordered box reserves: row 0 = top border, row 1 = earlier-lines
-    hint (always present, blank when nothing is hidden above), then the
-    visible input rows. The span is stable under scrolling and typing, so
-    a stationary mouse keeps pointing at the same text row.
-    """
-
-    rows, _top = _prompt_layout(state, width)
-    return 2, len(rows)
+    rows = layout_text(state.text, _text_budget(width))
+    return 2, max(1, min(len(rows), PROMPT_MAX_ROWS))
 
 
 def _prompt_scrollable(state: PromptState, width: int) -> bool:
     """True when the prompt wraps beyond the visible window."""
 
-    plain_rows, _offsets = layout_rows(
-        state.text, PROMPT_PREFIX, _inner_width(width)
-    )
-    return len(plain_rows) > PROMPT_MAX_ROWS
+    return len(layout_text(state.text, _text_budget(width))) > PROMPT_MAX_ROWS
+
+
+def _scroll_prompt(state: PromptState, delta: int, width: int) -> PromptState:
+    """Scroll the visible window without moving the caret."""
+
+    rows = layout_text(state.text, _text_budget(width))
+    total = len(rows)
+    if total <= PROMPT_MAX_ROWS or delta == 0:
+        return state
+    caret = max(0, min(len(state.text), state.caret))
+    caret_row = _caret_index(rows, caret)
+    top = _resolved_top(state, rows, caret_row, width)
+    max_top = total - PROMPT_MAX_ROWS
+    new_top = max(0, min(top + delta, max_top))
+    if new_top == top and state.view_top is not None:
+        return state
+    return replace(state, view_top=new_top)
+
+
+def _prompt_pointer_outside(
+    pointer: Pointer, state: PromptState, width: int
+) -> bool:
+    rows = layout_text(state.text, _text_budget(width))
+    visible = max(1, min(len(rows), PROMPT_MAX_ROWS))
+    offset = pointer.row - 2
+    return offset < 0 or offset >= visible
+
+
+def _edge_prompt_pointer(
+    pointer: Pointer, state: PromptState, width: int
+) -> Pointer:
+    """Clamp a held drag pointer to one cell past the box edge."""
+
+    rows = layout_text(state.text, _text_budget(width))
+    visible = max(1, min(len(rows), PROMPT_MAX_ROWS))
+    offset = pointer.row - 2
+    if offset < 0:
+        return replace(pointer, row=1, action="drag")
+    if offset >= visible:
+        return replace(pointer, row=2 + visible, action="drag")
+    return replace(pointer, action="drag")
 
 
 def reduce_prompt_mouse(
@@ -356,37 +435,80 @@ def reduce_prompt_mouse(
 
     if state.done or state.cancelled or pointer.button != 0:
         return state
-    rows, top = _prompt_layout(state, width)
-    visible = max(1, len(rows))
-    # Top border row + always-reserved "… N earlier lines" row.
-    lead = 2
+    budget = _text_budget(width)
+    rows = layout_text(state.text, budget)
+    total = len(rows)
+    caret = max(0, min(len(state.text), state.caret))
+    caret_row = _caret_index(rows, caret)
+    top = _resolved_top(state, rows, caret_row, width)
+    window_rows = min(total, PROMPT_MAX_ROWS)
+    last = min(total, top + PROMPT_MAX_ROWS)
+    visible = max(1, last - top)
+    scrollable = total > PROMPT_MAX_ROWS
+    bar_column = width - 3
+    if (
+        pointer.column >= bar_column
+        and scrollable
+        and pointer.action in ("press", "drag")
+        and state.anchor is None
+    ):
+        offset = pointer.row - 2
+        if 0 <= offset < visible:
+            new_top = scrollbar_top_for_row(offset, total, window_rows)
+            if pointer.action == "press":
+                state = replace(
+                    state, selection=None, anchor=None, notice=""
+                )
+            if new_top != top or state.view_top is None:
+                return replace(state, view_top=new_top)
+        return state
     if pointer.action == "press":
-        offset = pointer.row - lead
+        offset = pointer.row - 2
         if offset < 0 or offset >= visible:
             return state
-    else:
-        # Dragging past the last line still extends the selection to the end.
-        offset = max(0, min(visible - 1, pointer.row - lead))
-    row = top + offset
-    index = index_at_cell(
-        state.text,
-        row,
-        max(0, pointer.column - 2),
-        prefix=PROMPT_PREFIX,
-        width=_inner_width(width),
-    )
-    if pointer.action == "press":
+        index = index_at_cell(
+            state.text,
+            top + offset,
+            max(0, pointer.column - 2 - PROMPT_PREFIX_CELLS),
+            prefix="",
+            width=budget,
+        )
         return replace(
             state,
             caret=index,
             anchor=index,
             selection=None,
             notice="",
+            view_top=top,
         )
     if pointer.action == "drag" and state.anchor is not None:
+        offset = pointer.row - 2
+        new_top = top
+        if offset < 0:
+            step = max(1, min(WHEEL_SCROLL_ROWS, -offset))
+            new_top = max(0, top - step)
+            target_row = new_top
+        elif offset >= visible:
+            overshoot = offset - visible + 1
+            step = max(1, min(WHEEL_SCROLL_ROWS, overshoot))
+            max_top = max(0, total - PROMPT_MAX_ROWS)
+            new_top = min(max_top, top + step)
+            shown = min(window_rows, total - new_top)
+            target_row = new_top + max(1, shown) - 1
+        else:
+            target_row = top + offset
+        index = index_at_cell(
+            state.text,
+            target_row,
+            max(0, pointer.column - 2 - PROMPT_PREFIX_CELLS),
+            prefix="",
+            width=budget,
+        )
         start, end = sorted((state.anchor, index))
         selection = (start, end) if start != end else None
-        return replace(state, caret=index, selection=selection, notice="")
+        return replace(
+            state, caret=index, selection=selection, notice="", view_top=new_top
+        )
     if pointer.action == "release" and state.anchor is not None:
         if state.selection is not None:
             start, end = state.selection
@@ -394,18 +516,19 @@ def reduce_prompt_mouse(
             if copied:
                 return replace(
                     state,
+                    anchor=None,
                     copied=copied,
                     notice=f"Copied {len(copied)} characters",
                 )
-        return state
+        return replace(state, anchor=None)
     return state
 
 
 def _insert_paste(state: PromptState, text: str) -> PromptState:
     """Insert pasted text at the caret, replacing any selection.
 
-    Newlines inside the paste are kept: a copied block is one prompt, not one
-    Enter press per line.
+    Large pastes become a small text file plus a short placeholder token,
+    so the draft never forces the terminal to redraw a huge block.
     """
 
     if not text:
@@ -414,8 +537,17 @@ def _insert_paste(state: PromptState, text: str) -> PromptState:
         start, end = state.selection
     else:
         start = end = max(0, min(len(state.text), state.caret))
-    combined = state.text[:start] + text + state.text[end:]
-    return _edited(state, combined, start + len(text))
+    inserted = text
+    attachments = state.attachments
+    if should_attach(text, state.text):
+        attachment = create_attachment(text, attachments)
+        if attachment is not None:
+            inserted = attachment.token
+            attachments = (*attachments, attachment)
+    combined = state.text[:start] + inserted + state.text[end:]
+    return _edited(
+        state, combined, start + len(inserted), attachments=attachments
+    )
 
 
 def _accept_mention(
@@ -433,6 +565,38 @@ def _accept_mention(
 
 
 def reduce_prompt_key(
+    state: PromptState,
+    key: str | PasteEvent,
+    *,
+    width: int | None = None,
+    input_history: PromptHistory | None = None,
+) -> PromptState:
+    """Apply one key and keep the scroll window on the caret when needed."""
+
+    next_state = _reduce_prompt_key_impl(
+        state, key, width=width, input_history=input_history
+    )
+    if (
+        width is not None
+        and next_state is not state
+        and (next_state.text != state.text or next_state.caret != state.caret)
+    ):
+        budget = _text_budget(width)
+        old_rows = layout_text(state.text, budget)
+        old_caret = max(0, min(len(state.text), state.caret))
+        old_row = _caret_index(old_rows, old_caret)
+        old_top = _resolved_top(state, old_rows, old_row, width)
+        new_rows = layout_text(next_state.text, budget)
+        new_caret = max(0, min(len(next_state.text), next_state.caret))
+        new_row = _caret_index(new_rows, new_caret)
+        new_top = sticky_top(
+            old_top, new_row, len(new_rows), PROMPT_MAX_ROWS
+        )
+        next_state = replace(next_state, view_top=new_top)
+    return next_state
+
+
+def _reduce_prompt_key_impl(
     state: PromptState,
     key: str | PasteEvent,
     *,
@@ -502,9 +666,9 @@ def reduce_prompt_key(
         # submitted prompts. History used to win unconditionally, which
         # left a long prompt unscrollable whenever any history existed.
         if width is not None:
-            inner = _inner_width(width)
+            budget = _text_budget(width)
             row, total = caret_row_count(
-                state.text, state.caret, prefix=PROMPT_PREFIX, width=inner
+                state.text, state.caret, prefix="", width=budget
             )
             at_edge = (delta < 0 and row == 0) or (delta > 0 and row >= total - 1)
             if not at_edge:
@@ -512,8 +676,8 @@ def reduce_prompt_key(
                     state.text,
                     state.caret,
                     delta,
-                    prefix=PROMPT_PREFIX,
-                    width=inner,
+                    prefix="",
+                    width=budget,
                 )
                 if caret != state.caret:
                     return _moved(state, caret)
@@ -538,8 +702,8 @@ def reduce_prompt_key(
                 state.text,
                 caret,
                 step,
-                prefix=PROMPT_PREFIX,
-                width=_inner_width(width),
+                prefix="",
+                width=_text_budget(width),
             )
             if moved == caret:
                 break
@@ -693,37 +857,59 @@ def render_prompt(
     if width is None:
         parts.append(_render_line(state))
     else:
-        rows, top = _prompt_layout(state, width)
-        total, _offsets = layout_rows(
-            state.text, PROMPT_PREFIX, _inner_width(width)
+        content_width = _content_width(width)
+        budget = _text_budget(width)
+        all_rows = layout_text(state.text, budget)
+        total = len(all_rows)
+        caret = max(0, min(len(state.text), state.caret))
+        caret_row = _caret_index(all_rows, caret)
+        top = _resolved_top(state, all_rows, caret_row, width)
+        last = min(total, top + PROMPT_MAX_ROWS)
+        visible_count = max(1, last - top)
+        styled = [
+            _styled_row(
+                state,
+                all_rows[index],
+                row_index=index,
+                is_caret_row=(index == caret_row),
+            )
+            for index in range(top, last)
+        ]
+        marks = (
+            scrollbar_marks(top, total, visible_count)
+            if total > PROMPT_MAX_ROWS
+            else []
         )
-        # Bordered, fixed-height box: the earlier/later hint rows and the
-        # esc-clear row are ALWAYS reserved (blank when not applicable), so
-        # the box height — and every row's screen position — never changes
-        # while typing or scrolling. Toggling rows used to shift the block
-        # under a stationary mouse, making wheel scrolling lose its target.
-        box: list[object] = []
+        box: list[Text] = []
         if top:
             noun = "line" if top == 1 else "lines"
-            box.append(Text(f"  … {top} earlier {noun}", style="dim"))
+            earlier = Text(f"  … {top} earlier {noun}", style="dim")
         else:
-            box.append(Text(""))
-        box.extend(rows)
-        hidden = len(total) - top - len(rows)
+            earlier = Text("")
+        box.append(box_row(earlier, content_width))
+        for offset, row in enumerate(styled):
+            bar = marks[offset] if offset < len(marks) else ""
+            box.append(box_row(row, content_width, bar))
+        hidden = total - last
         if hidden:
             noun = "line" if hidden == 1 else "lines"
-            box.append(Text(f"  … {hidden} later {noun}", style="dim"))
+            later = Text(f"  … {hidden} later {noun}", style="dim")
         else:
-            box.append(Text(""))
+            later = Text("")
+        box.append(box_row(later, content_width))
         if state.notice:
-            box.append(Text(state.notice, style="dim cyan"))
+            footer_row = Text(state.notice, style="dim cyan")
         elif state.text:
             # Esc clears the whole draft in one press (after dismissing an
             # open palette). Shown only while there is something to clear,
             # and only when no notice is using the row.
-            box.append(Text("  esc clear", style="dim"))
+            footer_row = Text("  esc clear", style="dim")
         else:
-            box.append(Text(""))
+            footer_row = Text("")
+        box.append(box_row(footer_row, content_width))
+        for item in prune_attachments(state.text, state.attachments):
+            label = Text(f"  {attachment_summary(item)}", style="dim cyan")
+            box.append(box_row(label, content_width))
         parts.append(
             Panel(Group(*box), border_style="cyan", padding=(0, 1))
         )
@@ -767,7 +953,8 @@ def render_prompt(
         parts.append(Panel(table, title=title, border_style="cyan"))
         parts.append(
             Text(
-                "↑/↓ choose    Enter run    Tab complete    Esc hide · Esc clear    ⋯ takes arguments",
+                "↑/↓ choose    Enter run    Tab complete    Esc hide · "
+                "Esc clear    ⋯ takes arguments",
                 style="dim",
             )
         )
@@ -801,6 +988,24 @@ def _pointer_from(event: MouseEvent, height: int) -> Pointer | None:
     )
 
 
+def _framed_pointer_any(
+    event: MouseEvent, frame: TerminalFrame
+) -> Pointer | None:
+    """Map any pointer row past/before the bottom block for drag capture."""
+
+    if frame.bottom_rows <= 0:
+        return None
+    row = event.y - 1 - frame.bottom_top
+    if row >= frame.bottom_rows:
+        row = frame.bottom_rows - 1
+    return Pointer(
+        action=event.action,
+        row=row,
+        column=event.x - 1,
+        button=event.button,
+    )
+
+
 def _framed_pointer(
     event: MouseEvent, frame: TerminalFrame, state: PromptState
 ) -> Pointer | None:
@@ -809,12 +1014,19 @@ def _framed_pointer(
     The prompt block is the frame's bottom block. Its first row is where the
     last repaint actually painted it (``bottom_top``): when the block is
     taller than the terminal the visible part is its top, so deriving the
-    start from the full block height would misplace every click.
+    start from the full block height would misplace every click. Rows past
+    the painted end clamp to the last block row instead of being dropped —
+    on a very short terminal the block's tail is cropped, and a click on
+    the last visible row should still land in the prompt, not nowhere.
     """
 
     bottom_rows = frame.bottom_rows
     row = event.y - 1 - frame.bottom_top
-    if row < 0 or row >= bottom_rows:
+    if row < 0:
+        return None
+    if row >= bottom_rows:
+        row = bottom_rows - 1
+    if row < 0:
         return None
     return Pointer(
         action=event.action,
@@ -949,6 +1161,8 @@ def read_line(
                 assert frame is not None
                 frame.clear_selection()
             dragging_prompt = False
+            drag_pointer: Pointer | None = None
+            last_drag_scroll = 0.0
             # Set after the wheel hands control to the terminal. The prompt is
             # not repainted until a key takes the pointer back, so the viewport
             # cannot snap away from the lines the reader is looking at.
@@ -959,6 +1173,25 @@ def read_line(
                         return ""
                     key = reader.read(0.05)
                     if key is None:
+                        if dragging_prompt and drag_pointer is not None:
+                            now = time.monotonic()
+                            if (
+                                now - last_drag_scroll >= DRAG_SCROLL_SECONDS
+                                and _prompt_pointer_outside(
+                                    drag_pointer, state, console.width
+                                )
+                            ):
+                                before = state
+                                state = reduce_prompt_mouse(
+                                    state,
+                                    _edge_prompt_pointer(
+                                        drag_pointer, state, console.width
+                                    ),
+                                    width=console.width,
+                                )
+                                last_drag_scroll = now
+                                if state != before:
+                                    repaint()
                         continue
                     if key == "resize":
                         # The frame recomputes its layout (and re-wraps
@@ -981,18 +1214,64 @@ def read_line(
                             assert frame is not None
                             wheel_pointer = _framed_pointer(key, frame, state)
                             if wheel_pointer is not None:
-                                step = -1 if key.wheel > 0 else 1
-                                caret = move_caret_row(
-                                    state.text,
-                                    state.caret,
-                                    step,
-                                    prefix=PROMPT_PREFIX,
-                                    width=_inner_width(console.width),
+                                delta = (
+                                    -WHEEL_SCROLL_ROWS
+                                    if key.wheel > 0
+                                    else WHEEL_SCROLL_ROWS
                                 )
-                                if caret != state.caret:
-                                    state = _moved(state, caret)
+                                before = state
+                                state = _scroll_prompt(
+                                    state, delta, console.width
+                                )
+                                if state != before:
                                     repaint()
                                 continue
+                        if (
+                            dragging_prompt
+                            and key.action in ("drag", "release")
+                        ):
+                            width = console.width
+                            if key.action == "drag":
+                                if framed:
+                                    assert frame is not None
+                                    pointer = _framed_pointer_any(key, frame)
+                                else:
+                                    assert live is not None
+                                    shape = live._live_render._shape
+                                    pointer = _pointer_from(
+                                        key, shape[1] if shape else 0
+                                    )
+                                if pointer is None:
+                                    pointer = drag_pointer
+                                if pointer is not None:
+                                    pointer = replace(pointer, action="drag")
+                                    state = reduce_prompt_mouse(
+                                        state, pointer, width=width
+                                    )
+                                    drag_pointer = pointer
+                                    last_drag_scroll = time.monotonic()
+                            else:
+                                if drag_pointer is None:
+                                    drag_pointer = Pointer("release", 0, 0, 0)
+                                state = reduce_prompt_mouse(
+                                    state,
+                                    replace(drag_pointer, action="release"),
+                                    width=width,
+                                )
+                                dragging_prompt = False
+                                drag_pointer = None
+                            if state.copied:
+                                ok = copy_text(
+                                    state.copied,
+                                    stream=_copy_stream(console, frame),
+                                )
+                                if not ok:
+                                    state = replace(
+                                        state, notice="Clipboard unavailable"
+                                    )
+                                state = replace(state, copied="")
+                            repaint()
+                            continue
                         if framed:
                             assert frame is not None
                             if frame.handle_mouse(key):
@@ -1029,16 +1308,16 @@ def read_line(
                                 # belongs to the prompt (scroll the draft, or
                                 # swallow at its edges) — never hand it to the
                                 # terminal's scrollback or the frame's chat.
-                                step = -1 if key.wheel > 0 else 1
-                                caret = move_caret_row(
-                                    state.text,
-                                    state.caret,
-                                    step,
-                                    prefix=PROMPT_PREFIX,
-                                    width=_inner_width(console.width),
+                                delta = (
+                                    -WHEEL_SCROLL_ROWS
+                                    if key.wheel > 0
+                                    else WHEEL_SCROLL_ROWS
                                 )
-                                if caret != state.caret:
-                                    state = _moved(state, caret)
+                                before = state
+                                state = _scroll_prompt(
+                                    state, delta, console.width
+                                )
+                                if state != before:
                                     repaint()
                                 continue
                             if history_partial:
@@ -1059,11 +1338,13 @@ def read_line(
                             # coordinates from the frame's bottom height.
                             assert frame is not None
                             pointer = _framed_pointer(key, frame, state)
+                            block_rows = frame.bottom_rows
                         else:
                             assert live is not None
                             shape = live._live_render._shape
                             height = shape[1] if shape else 0
                             pointer = _pointer_from(key, height)
+                            block_rows = height
                         width = console.width
                         lead, visible = _prompt_block_geometry(state, width)
                         inside = (
@@ -1072,70 +1353,76 @@ def read_line(
                         )
                         if key.action == "press":
                             dragging_prompt = inside
+                            drag_pointer = pointer if inside else None
                             if inside and pointer is not None:
                                 state = reduce_prompt_mouse(
                                     state, pointer, width=width
                                 )
                             elif key.button == 0:
-                                selection.press(key.x, key.y)
-                                state = replace(
-                                    state, selection=None, anchor=None
+                                in_block = (
+                                    pointer is not None
+                                    and 0 <= pointer.row < block_rows
                                 )
-                                if framed:
-                                    assert frame is not None
-                                    frame.set_selection(
-                                        (key.x, key.y), (key.x, key.y)
-                                    )
-                        elif key.action == "drag":
-                            if dragging_prompt and pointer is not None:
-                                state = reduce_prompt_mouse(
-                                    state, pointer, width=width
-                                )
-                            else:
-                                selection.drag(key.x, key.y)
-                                if framed:
-                                    assert frame is not None
-                                    frame.set_selection(
-                                        selection.anchor or (key.x, key.y),
-                                        (key.x, key.y),
-                                    )
-                                    # The frame already painted the highlight;
-                                    # a normal repaint would only add work.
-                                    continue
-                        elif key.action == "release":
-                            if dragging_prompt and pointer is not None:
-                                state = reduce_prompt_mouse(
-                                    state, pointer, width=width
-                                )
-                            else:
-                                anchor = selection.anchor
-                                frame_text = ""
-                                if framed and anchor is not None and anchor != (
-                                    key.x,
-                                    key.y,
-                                ):
-                                    assert frame is not None
-                                    frame_text = frame.selection_text(
-                                        anchor, (key.x, key.y)
-                                    )
-                                copied = selection.release(key.x, key.y)
-                                if framed:
-                                    assert frame is not None
-                                    frame.clear_selection()
-                                    copied = frame_text or None
-                                if copied:
-                                    ok = copy_text(
-                                        copied, stream=_copy_stream(console, frame)
-                                    )
+                                if in_block:
+                                    # Hint/notice/attachment rows inside the
+                                    # prompt box must not start a chat drag.
                                     state = replace(
-                                        state,
-                                        notice=(
-                                            f"Copied {len(copied)} characters"
-                                            if ok
-                                            else "Clipboard unavailable"
-                                        ),
+                                        state, selection=None, anchor=None
                                     )
+                                    if framed:
+                                        assert frame is not None
+                                        frame.clear_selection()
+                                else:
+                                    selection.press(key.x, key.y)
+                                    state = replace(
+                                        state, selection=None, anchor=None
+                                    )
+                                    if framed:
+                                        assert frame is not None
+                                        frame.set_selection(
+                                            (key.x, key.y), (key.x, key.y)
+                                        )
+                        elif key.action == "drag":
+                            selection.drag(key.x, key.y)
+                            if framed:
+                                assert frame is not None
+                                frame.set_selection(
+                                    selection.anchor or (key.x, key.y),
+                                    (key.x, key.y),
+                                )
+                                # The frame already painted the highlight;
+                                # a normal repaint would only add work.
+                                continue
+                        elif key.action == "release":
+                            anchor = selection.anchor
+                            frame_text = ""
+                            if framed and anchor is not None and anchor != (
+                                key.x,
+                                key.y,
+                            ):
+                                assert frame is not None
+                                frame_text = frame.selection_text(
+                                    anchor, (key.x, key.y)
+                                )
+                            copied = selection.release(key.x, key.y)
+                            if framed:
+                                assert frame is not None
+                                frame.clear_selection()
+                                copied = frame_text or None
+                            if copied:
+                                ok = copy_text(
+                                    copied, stream=_copy_stream(console, frame)
+                                )
+                                state = replace(
+                                    state,
+                                    notice=(
+                                        f"Copied {len(copied)} characters"
+                                        if ok
+                                        else "Clipboard unavailable"
+                                    ),
+                                )
                             dragging_prompt = False
+                            drag_pointer = None
                         if state.copied:
                             ok = copy_text(
                                 state.copied, stream=_copy_stream(console, frame)
@@ -1194,14 +1481,19 @@ def read_line(
         return Prompt.ask("[bold]You[/bold]")
     if state.cancelled:
         raise KeyboardInterrupt
-    text = state.text
-    if text.strip():
+    compact = state.text
+    text = expand_attachments(compact, state.attachments)
+    if compact.strip():
         # Slash commands are not chat messages: echoing them as "You: ..."
         # leaves a transcript impression the user never sent. They still
-        # go to history so Up recalls them.
-        if not text.strip().startswith("/"):
-            console.print(Text.assemble(("You: ", "bold"), text))
-        input_history.remember(text)
+        # go to history so Up recalls them. Attached pastes stay compact on
+        # screen while the expanded text is what gets sent.
+        if not compact.strip().startswith("/"):
+            console.print(Text.assemble(("You: ", "bold"), compact))
+            input_history.remember(text)
+        else:
+            input_history.remember(compact)
+            text = compact
     return text
 
 

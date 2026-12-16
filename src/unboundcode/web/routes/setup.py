@@ -197,11 +197,17 @@ def generate_soul_from_description(req: SoulGenerateRequest):
 
         return {"success": True, "content": result}
     except ImportError as e:
-        raise HTTPException(status_code=500, detail=f"Missing dependency: {e}")
+        from unboundcode.memstore.secrets import redact
+
+        raise HTTPException(status_code=500, detail=f"Missing dependency: {redact(str(e))}")
     except RuntimeError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        from unboundcode.memstore.secrets import redact
+
+        raise HTTPException(status_code=500, detail=redact(str(e)))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Generation failed: {e}")
+        from unboundcode.memstore.secrets import redact
+
+        raise HTTPException(status_code=500, detail=f"Generation failed: {redact(str(e))}")
 
 
 @router.post("/setup/soul/preset")
@@ -238,8 +244,10 @@ def save_soul_content(
             raise HTTPException(
                 status_code=400, detail="Invalid soul: missing 'behaviors' section")
     except yaml.YAMLError as e:
+        from unboundcode.memstore.secrets import redact
+
         raise HTTPException(
-            status_code=400, detail=f"Invalid YAML syntax: {e}")
+            status_code=400, detail=f"Invalid YAML syntax: {redact(str(e))}")
 
     from unboundcode.onboarding import save_soul
 

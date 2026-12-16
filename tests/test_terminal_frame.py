@@ -27,6 +27,31 @@ def _frame(console: Console) -> TerminalFrame:
     return TerminalFrame(console, bottom=lambda: Text("PROMPT"))
 
 
+def test_short_terminal_never_crops_the_bottom_block() -> None:
+    """Regression: on a short terminal the painted rows were cropped to the
+    terminal height, cutting the bottom of the prompt box off-screen while
+    bottom_top/bottom_rows still described the full block — prompt clicks
+    then mapped to wrong rows (or nowhere) at maximum box size. The chat
+    must shrink instead; the whole bottom block always fits on screen."""
+    stream = io.StringIO()
+    console = Console(file=stream, width=40, height=8, force_terminal=True)
+    from rich.console import Group
+
+    frame = TerminalFrame(
+        console,
+        bottom=lambda: Group(*[Text(f"prompt {i}") for i in range(6)]),
+    )
+    frame._stream = stream
+    frame._active = True
+    frame._lines = [Text(f"line {index:03d}") for index in range(60)]
+    frame.repaint()
+
+    # Header + chat + bottom(6) + hint must fit the 8-row terminal.
+    assert frame.bottom_top + frame.bottom_rows + 1 <= 8
+    painted = stream.getvalue()
+    assert "prompt 5" in painted  # last prompt row is on screen
+
+
 def test_wheel_over_the_bottom_block_never_scrolls_the_chat() -> None:
     """Regression: frame.handle_mouse scrolled the chat for wheel events at
     any row, so events routed here from the prompt/dock area (expanded

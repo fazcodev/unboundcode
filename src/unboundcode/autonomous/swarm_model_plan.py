@@ -197,17 +197,19 @@ async def _ask_selector(
 ) -> str:
     # No output cap: reasoning models spend the budget thinking and return
     # empty content under a small cap (observed live at 800 and 4096).
+    from unboundcode.redaction import redact_messages_for_model
+
+    messages = redact_messages_for_model(
+        [
+            Message(role="system", content=MODEL_ASSIGNMENT_PROMPT),
+            Message(
+                role="user",
+                content=_selector_request(task_description, roles, pinned, eligible),
+            ),
+        ]
+    )
     response = await asyncio.wait_for(
-        provider.chat(
-            [
-                Message(role="system", content=MODEL_ASSIGNMENT_PROMPT),
-                Message(
-                    role="user",
-                    content=_selector_request(task_description, roles, pinned, eligible),
-                ),
-            ],
-            temperature=0.0,
-        ),
+        provider.chat(messages, temperature=0.0),
         timeout=_SELECTOR_TIMEOUT,
     )
     return (getattr(response, "content", "") or "")[:_MAX_RESPONSE_CHARS]

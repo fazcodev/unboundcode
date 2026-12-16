@@ -94,6 +94,22 @@ def _path_key(value: str | None) -> str:
     return os.path.normcase(os.path.abspath(str(value)))
 
 
+def _redact_record(value: Any) -> Any:
+    """Recursively redact strings before a session record is stored (H6)."""
+
+    from unboundcode.memstore.secrets import redact
+
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, list):
+        return [_redact_record(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_record(item) for item in value)
+    if isinstance(value, dict):
+        return {key: _redact_record(item) for key, item in value.items()}
+    return value
+
+
 @dataclass
 class SessionKey:
     """Structured session key with agent namespacing.
@@ -102,6 +118,15 @@ class SessionKey:
     """
     agent_id: str = "main"
     session_id: str = field(default_factory=lambda: str(uuid.uuid4())[:8])
+
+    def __post_init__(self) -> None:
+        # N10: no path separators or traversal. A dot is allowed for the
+        # swarm worker id form (for example sw_deadbeef.t7); the filename
+        # always carries the agent prefix, so a bare dot cannot escape.
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", str(self.agent_id)) or not re.fullmatch(
+            r"[A-Za-z0-9_.-]+", str(self.session_id)
+        ) or str(self.agent_id) in (".", "..") or str(self.session_id) in (".", ".."):
+            raise ValueError("Invalid session id")
 
     @classmethod
     def parse(cls, key: str) -> "SessionKey":
@@ -117,10 +142,6 @@ class SessionKey:
         else:
             agent_id, session_id = "main", str(key)
         # N10: ids may not contain path separators or traversal characters.
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", agent_id) or not re.fullmatch(
-            r"[A-Za-z0-9_-]+", session_id
-        ):
-            raise ValueError("Invalid session id")
         return cls(agent_id=agent_id, session_id=session_id)
 
     def __str__(self) -> str:
@@ -311,8 +332,13 @@ class SessionStore:
         self._sessions: dict[str, ConversationSession] = {}
 
     def _get_session_path(self, key: SessionKey) -> Path:
-        """Get the JSONL file path for a session."""
-        return self.sessions_dir / key.filename
+        """Get the JSONL file path for a session, staying inside the store."""
+        filename = key.filename
+        sessions_dir = self.sessions_dir.resolve()
+        path = (sessions_dir / filename).resolve()
+        if path.parent != sessions_dir:
+            raise ValueError("Invalid session id")
+        return path
 
     def path_for(self, key: SessionKey | str) -> Path:
         """Return the JSONL path for a session key, without loading the file."""
@@ -428,12 +454,8 @@ class SessionStore:
         if session is None:
             session = self.load(key)
 
-        # Append to JSONL (H6: redact stored content).
-        from unboundcode.memstore.secrets import redact
-
-        payload = message.to_dict()
-        if isinstance(payload.get("content"), str):
-            payload["content"] = redact(payload["content"])
+        # Append to JSONL (H6: redact every stored field recursively).
+        payload = _redact_record(message.to_dict())
         with open(path, "a") as f:
             f.write(json.dumps(payload) + "\n")
 
@@ -463,7 +485,7 @@ class SessionStore:
         if session is None:
             session = self.load(key)
 
-        record = {"_type": "compaction", "v": 2, **checkpoint.to_dict()}
+        record = _redact_record({"_type": "compaction", "v": 2, **checkpoint.to_dict()})
         with open(path, "a") as f:
             f.write(json.dumps(record) + "\n")
 
@@ -493,11 +515,11 @@ class SessionStore:
         if session is None:
             return False
 
-        record = {
+        record = _redact_record({
             "_type": "session_state",
             "state": state,
             "updated_at": time.time(),
-        }
+        })
         with open(path, "a") as f:
             f.write(json.dumps(record) + "\n")
 
@@ -839,7 +861,10 @@ class SessionStore:
                 continue
 
             agent_id, session_id = parts
-            key = SessionKey(agent_id=agent_id, session_id=session_id)
+            try:
+                key = SessionKey(agent_id=agent_id, session_id=session_id)
+            except ValueError:
+                continue
 
             session = self.load(key)
             if session:

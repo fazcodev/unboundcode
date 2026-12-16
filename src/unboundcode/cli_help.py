@@ -36,6 +36,7 @@ SESSION_COMMANDS: tuple[tuple[str, str], ...] = (
     ),
     ("/trust [on|off]", "Toggle folder trust for this project (loads its docs, skills, memory, hooks, and LSP)"),
     ("/permissions", "List or remove saved per-project shell prefix rules"),
+    ("/sandbox [list|allow|allow-read] [path]", "Show or add OS sandbox path exceptions for this project"),
     ("/reveal-secrets [seconds]", "Show vendor secrets in model context briefly"),
     ("/allow <path>", "Allow a directory root (default: this project; --global for all sessions)"),
     ("/deny <glob>", "Deny a path or glob (default: this project; --global for all sessions)"),
@@ -307,6 +308,88 @@ COMMAND_DETAILS: dict[str, CommandDetails] = {
             "Runs immediately mid-turn and never touches the conversation.",
         ),
         examples=("/auto-approve", "/auto-approve off", "/autoapprove on"),
+    ),
+    "/trust": CommandDetails(
+        summary="Trust or untrust this folder for project instructions.",
+        usage=("/trust", "/trust on", "/trust off"),
+        arguments=(
+            (
+                "on | off",
+                "Set the state explicitly. With no argument, toggles the "
+                "current state.",
+            ),
+        ),
+        notes=(
+            "A trusted folder loads its UNBOUNDCODE.md, project skills, "
+            "repo memory, project hooks, and LSP servers. An untrusted "
+            "folder loads none of those; the files stay readable with "
+            "file_read at tool-output trust.",
+            "Trust is recorded per folder in ~/.unboundcode/hook_trust.json "
+            "and takes effect immediately, without a restart.",
+            "Hooks keep a separate content fingerprint: editing a hook "
+            "script needs one new confirmation even in a trusted folder.",
+        ),
+        examples=("/trust", "/trust on", "/trust off"),
+    ),
+    "/permissions": CommandDetails(
+        summary="List or remove saved per-project shell prefix rules.",
+        usage=("/permissions", "/permissions remove <n|prefix>"),
+        arguments=(
+            (
+                "remove <n|prefix>",
+                "Remove the rule by its 1-based number or exact prefix.",
+            ),
+        ),
+        notes=(
+            "Rules are saved when you answer 't' (yes to this command "
+            "prefix) at a permission prompt, e.g. approving 'npm test' "
+            "saves the 'npm test' prefix for this project.",
+            "Only simple commands become rules; compound shell commands "
+            "with metacharacters are never saved.",
+        ),
+        examples=("/permissions", "/permissions remove 1"),
+    ),
+    "/sandbox": CommandDetails(
+        summary="Show or add OS sandbox path exceptions for this project.",
+        usage=(
+            "/sandbox",
+            "/sandbox list",
+            "/sandbox allow <path>",
+            "/sandbox allow-read <path>",
+        ),
+        arguments=(
+            (
+                "allow <path>",
+                "Allow read-write access to a path inside the shell sandbox.",
+            ),
+            (
+                "allow-read <path>",
+                "Allow read-only access to a path inside the shell sandbox.",
+            ),
+        ),
+        notes=(
+            "Rules are stored in ~/.unboundcode/sandbox.json for this "
+            "project only and never in the repository.",
+            "Without the OS sandbox backend (for example on Windows), the "
+            "permission gate still applies to every command.",
+        ),
+        examples=("/sandbox", "/sandbox allow ~/cache", "/sandbox allow-read /data"),
+    ),
+    "/reveal-secrets": CommandDetails(
+        summary="Temporarily show vendor secrets in model context.",
+        usage=("/reveal-secrets", "/reveal-secrets <seconds>"),
+        arguments=(
+            (
+                "<seconds>",
+                "How long to keep context redaction off (default 60).",
+            ),
+        ),
+        notes=(
+            "Only high-confidence vendor keys are hidden from the model; "
+            "storage and outbound redaction stay on the whole time.",
+            "Turns itself off when the timer expires.",
+        ),
+        examples=("/reveal-secrets", "/reveal-secrets 30"),
     ),
     "/compaction": CommandDetails(
         summary=(

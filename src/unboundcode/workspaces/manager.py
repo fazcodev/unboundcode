@@ -173,8 +173,20 @@ def _git_identity_args() -> list[str]:
     ]
 
 
+def _git_executable(cwd: Path) -> str:
+    from unboundcode.binaries import resolve_binary
+
+    git = resolve_binary("git", workspace=cwd)
+    if git is None:
+        raise WorkspaceError(
+            "GIT_UNAVAILABLE",
+            "git was not found in PATH (or points inside the workspace)",
+        )
+    return git
+
+
 def _git(cwd: Path, *args: str, check: bool = True, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    command = ["git", "-C", str(cwd), *_git_identity_args(), *args]
+    command = [_git_executable(cwd), "-C", str(cwd), *_git_identity_args(), *args]
     try:
         completed = subprocess.run(
             command,
@@ -672,7 +684,7 @@ class WorkspaceManager:
                     if source.is_symlink():
                         # Symlink blob: target text, mode 120000.
                         blob = subprocess.run(
-                            ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+                            [_git_executable(repo), "-C", str(repo), "hash-object", "-w", "--stdin"],
                             input=os.readlink(source).encode("utf-8"),
                             capture_output=True,
                             timeout=_GIT_TIMEOUT,
@@ -729,7 +741,7 @@ class WorkspaceManager:
                             continue
                         if full.is_symlink():
                             blob = subprocess.run(
-                                ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+                                [_git_executable(repo), "-C", str(repo), "hash-object", "-w", "--stdin"],
                                 input=os.readlink(full).encode("utf-8"),
                                 capture_output=True,
                                 timeout=_GIT_TIMEOUT,
@@ -1284,7 +1296,7 @@ class WorkspaceManager:
                     overlap.append(rel)
                     continue
                 snapshot = subprocess.run(
-                    ["git", "-C", str(repo), "cat-file", "-p", f"{main_now}:{rel}"],
+                    [_git_executable(repo), "-C", str(repo), "cat-file", "-p", f"{main_now}:{rel}"],
                     capture_output=True,
                     timeout=_GIT_TIMEOUT,
                 )
@@ -1331,7 +1343,7 @@ class WorkspaceManager:
             # Binary-safe read: `git show` through the text-mode _git helper
             # would corrupt non-UTF-8 content (errors="replace" round-trip).
             blob = subprocess.run(
-                ["git", "-C", str(repo), "cat-file", "-p", f"{merged_tree}:{rel}"],
+                [_git_executable(repo), "-C", str(repo), "cat-file", "-p", f"{merged_tree}:{rel}"],
                 capture_output=True,
                 timeout=_GIT_TIMEOUT,
             )

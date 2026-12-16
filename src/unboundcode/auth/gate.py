@@ -158,11 +158,17 @@ def _env_request(args: dict[str, Any]) -> list[str] | None:
     return names
 
 
-def _saved_prefix_matches(tool_name: str, args: dict[str, Any]) -> bool:
+def _saved_prefix_matches(
+    tool_name: str,
+    args: dict[str, Any],
+    project_path: str | None = None,
+) -> bool:
     from unboundcode.auth.permissions_store import matches_prefix
 
     command = args.get("command")
-    return isinstance(command, str) and matches_prefix(tool_name, command)
+    return isinstance(command, str) and matches_prefix(
+        tool_name, command, project_path
+    )
 
 
 def _note_blocked(context: ApprovalContext, tool_name: str, args: dict[str, Any]) -> None:
@@ -208,6 +214,8 @@ class PermissionOutcome:
     method: str = "policy"  # policy | auto | user | denied
     capability: str = ""
     final: bool = True
+    # N11: exact protected paths a human allowed for one move/delete.
+    approved_denied_paths: list[str] = field(default_factory=list)
 
     def __bool__(self) -> bool:
         return self.allowed
@@ -232,6 +240,7 @@ class PermissionGate:
         audit_log: AuditLog | None = None,
         settings: Settings | None = None,
         session_id: str = "",
+        project_path: str | None = None,
     ):
         self.capability_set = capability_set
         self.settings = settings or get_settings()
@@ -241,6 +250,7 @@ class PermissionGate:
         )
         self.audit_log = audit_log
         self.session_id = session_id
+        self.project_path = project_path
 
     # ── Capability resolution ────────────────────────────────────────────────
 
@@ -278,6 +288,15 @@ class PermissionGate:
             return getattr(permissions, key, "ask")
 
         return "ask" if requires_permission else "auto"
+
+    def _git_approval_mode(self, args: dict[str, Any]) -> str:
+        """Git push always asks; other actions follow the git setting (H4/N13)."""
+
+        permissions = self.settings.permissions
+        configured = getattr(permissions, "git", "auto")
+        if str(args.get("action", "")).lower() == "push":
+            return "deny" if configured == "deny" else "ask"
+        return configured
 
     # ── Authorization ────────────────────────────────────────────────────────
 
@@ -447,7 +466,10 @@ class PermissionGate:
             )
 
         policy_kwargs = self._policy_kwargs(tool_name, args)
-        mode = self.approval_mode(tool_name, requires_permission)
+        if tool_name == "git":
+            mode = self._git_approval_mode(args)
+        else:
+            mode = self.approval_mode(tool_name, requires_permission)
         # Argument-dependent cases (hard memory_forget, global memory_save) must
         # reach the human-only branch too, not only the fixed tool-name set.
         if _never_auto_approve(tool_name, args) and mode != "deny":
@@ -467,6 +489,48 @@ class PermissionGate:
             **policy_kwargs,
         )
         if decision is PolicyAction.DENY:
+            # N11: renaming/deleting a protected directory is an ASK with the
+            # matching pattern shown, not a hard deny — a human may approve
+            # one rename. Unattended runs (no prompter) stay DENY.
+            protected: list[tuple[str, str]] = []
+            if tool_name in ("file_move", "file_delete") and prompter is not None:
+                raw_paths = (
+                    [args.get("source")] if tool_name == "file_move" else [args.get("path")]
+                )
+                for raw_path in raw_paths:
+                    if not isinstance(raw_path, str) or not raw_path:
+                        continue
+                    pattern = self.policy_engine.protected_directory_pattern(raw_path)
+                    if pattern:
+                        protected.append((raw_path, pattern))
+            if protected:
+                patterns = ", ".join(sorted({pattern for _, pattern in protected}))
+                choice = prompter(
+                    display_name,
+                    args,
+                    f"Protected directory matches {patterns}. "
+                    "Allow this move/delete once?",
+                )
+                if choice == "y":
+                    paths = [raw for raw, _ in protected]
+                    self._audit(
+                        AuditEventType.PERMISSION_GRANTED,
+                        display_name,
+                        capabilities[0] if len(capabilities) == 1 else None,
+                        {"method": "user", "protected_override": patterns},
+                        session_id=session_id,
+                    )
+                    return PermissionOutcome.allow(
+                        method="user", approved_denied_paths=paths
+                    )
+                _note_blocked(context, tool_name, args)
+                return self._deny(
+                    display_name,
+                    "Permission denied by user",
+                    session_id,
+                    method="user",
+                    denied_by="user",
+                )
             self._audit(
                 AuditEventType.POLICY_VIOLATION,
                 display_name,
@@ -523,7 +587,9 @@ class PermissionGate:
                         method="user",
                         denied_by="user",
                     )
-            elif tool_name == "bash_execute" and _saved_prefix_matches(tool_name, args):
+            elif tool_name == "bash_execute" and _saved_prefix_matches(
+                tool_name, args, self.project_path
+            ):
                 # H4: a saved per-project simple-command prefix rule.
                 method = "user"
             elif not is_attachment and (
@@ -567,7 +633,7 @@ class PermissionGate:
                                 method="user",
                                 denied_by="user",
                             )
-                        add_prefix(prefix, command)
+                        add_prefix(prefix, command, project=self.project_path)
                     else:
                         context.auto_approve_tools.add(tool_name)
                     method = "user"
@@ -593,9 +659,13 @@ class PermissionGate:
         else:
             method = "policy"
 
-        # Record successful use for scope limits and rate limits.
-        for capability in capabilities:
-            self.policy_engine.record(capability, **policy_kwargs)
+        # Record successful use for scope limits and rate limits. Resource
+        # counters (files_created) belong to the call, not to every capability.
+        for index, capability in enumerate(capabilities):
+            record_kwargs = policy_kwargs if index == 0 else {
+                key: value for key, value in policy_kwargs.items() if key != "action"
+            }
+            self.policy_engine.record(capability, **record_kwargs)
 
         self._audit(
             AuditEventType.PERMISSION_GRANTED,
@@ -639,6 +709,10 @@ class PermissionGate:
             working_directory = args.get("working_directory")
             if isinstance(working_directory, str) and working_directory:
                 kwargs["path"] = working_directory
+
+        # M7: only file_write can create a file; file_edit edits an existing one.
+        if tool_name == "file_write":
+            kwargs["action"] = "create_file"
 
         return kwargs
 

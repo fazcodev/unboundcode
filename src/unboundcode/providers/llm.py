@@ -393,6 +393,9 @@ class Provider:
         Returns:
             LLMResponse with content and/or tool calls.
         """
+        from unboundcode.redaction import redact_messages_for_model
+
+        messages = redact_messages_for_model(list(messages))
         kwargs = self._request_kwargs(
             messages,
             tools,
@@ -517,6 +520,9 @@ class Provider:
         produces a usable answer.
         """
 
+        from unboundcode.redaction import redact_messages_for_model
+
+        messages = redact_messages_for_model(list(messages))
         kwargs = self._request_kwargs(
             messages,
             tools,

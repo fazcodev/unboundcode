@@ -150,8 +150,7 @@ async def chat_websocket(websocket: WebSocket):
             if not user_message:
                 continue
             # New clients ask to stream and answer approvals. Older clients
-            # keep the previous auto-approve behavior instead of hanging on a
-            # prompt they cannot display.
+            # receive an ASK they cannot answer; the gate denies it (N5).
             stream_events = bool(message_data.get("stream"))
             retry = _LIMITER.check(
                 "chat",
@@ -179,9 +178,8 @@ async def chat_websocket(websocket: WebSocket):
                         conversation_id=resume_id or message_data.get("conversation_id"),
                         role_models=_role_models(),
                     )
-                    # A websocket has no terminal prompt. ASK decisions go to
-                    # the dashboard when it opted into streaming, and fall back
-                    # to auto-approval only for clients that cannot answer.
+                    # A websocket has no terminal prompt. Stream clients get
+                    # approval cards; non-stream clients get a denial (N5).
                     agent.approval_timeout = max(
                         30.0, min(300.0, float(service.chat_timeout_seconds))
                     )
@@ -192,8 +190,13 @@ async def chat_websocket(websocket: WebSocket):
                         }
                     )
             except Exception as error:
+                from unboundcode.memstore.secrets import redact
+
                 await websocket.send_json(
-                    {"type": "error", "content": f"Provider error: {error}"}
+                    {
+                        "type": "error",
+                        "content": "Provider error: " + redact(str(error)),
+                    }
                 )
                 await websocket.send_json({"type": "done"})
                 continue
@@ -222,8 +225,13 @@ async def chat_websocket(websocket: WebSocket):
                             provider=active_provider or requested_provider,
                         )
                 except Exception as error:
+                    from unboundcode.memstore.secrets import redact
+
                     await websocket.send_json(
-                        {"type": "error", "content": f"Provider error: {error}"}
+                        {
+                            "type": "error",
+                            "content": "Provider error: " + redact(str(error)),
+                        }
                     )
                     await websocket.send_json({"type": "done"})
                     continue
@@ -237,8 +245,7 @@ async def chat_websocket(websocket: WebSocket):
                 await events.put(event)
 
             # Only clients that opted into streaming receive events and
-            # answer prompts; older clients keep the previous auto-approve
-            # behavior instead of waiting on a panel they cannot render.
+            # answer prompts; older clients get no auto-approval (N5).
             agent.set_event_handler(on_event if stream_events else None)
             sender = asyncio.create_task(_pump_events(websocket, events))
             run_task = asyncio.create_task(agent.run(user_message))
@@ -323,8 +330,10 @@ async def chat_websocket(websocket: WebSocket):
                             }
                         )
                     except Exception as error:
+                        from unboundcode.memstore.secrets import redact
+
                         await events.put(
-                            {"type": "error", "content": f"LLM Error: {error}"}
+                            {"type": "error", "content": "LLM Error: " + redact(str(error))}
                         )
             finally:
                 receive_task.cancel()
@@ -338,7 +347,9 @@ async def chat_websocket(websocket: WebSocket):
         pass
     except Exception as error:
         try:
-            await websocket.send_json({"type": "error", "content": str(error)})
+            from unboundcode.memstore.secrets import redact
+
+            await websocket.send_json({"type": "error", "content": redact(str(error))})
         except Exception:
             pass
     finally:
@@ -376,8 +387,18 @@ async def chat_http(
             success=True,
             conversation_id=agent.conversation_id,
         )
+    except ValueError as error:
+        if "invalid session id" in str(error).lower():
+            raise HTTPException(
+                status_code=400, detail="Invalid conversation id"
+            ) from error
+        from unboundcode.memstore.secrets import redact
+
+        raise HTTPException(status_code=500, detail=redact(str(error))) from error
     except Exception as error:
-        raise HTTPException(status_code=500, detail=str(error)) from error
+        from unboundcode.memstore.secrets import redact
+
+        raise HTTPException(status_code=500, detail=redact(str(error))) from error
     finally:
         if agent is not None:
             agent.close()
@@ -424,7 +445,10 @@ async def get_conversation_messages(
     del session
     from unboundcode.sessions.manager import SessionStore
 
-    session = SessionStore().load(conversation_id)
+    try:
+        session = SessionStore().load(conversation_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid conversation id")
     if session is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
     return {"messages": [message.to_dict() for message in session.messages]}

@@ -16,6 +16,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
+from rich.cells import cell_len
 from rich.console import Console, Group
 from rich.live import Live
 from rich.panel import Panel
@@ -38,6 +39,14 @@ from unboundcode.agent.path_complete import (
     refresh_path_index,
     render_mention_panel,
 )
+from unboundcode.agent.prompt_attachment import (
+    PromptAttachment,
+    attachment_summary,
+    create_attachment,
+    expand_attachments,
+    prune_attachments,
+    should_attach,
+)
 from unboundcode.agent.prompt_history import PromptHistory
 from unboundcode.agent.prompt_queue import PromptQueue, QueuedPrompt
 from unboundcode.agent.terminal_clipboard import copy_text
@@ -51,7 +60,19 @@ from unboundcode.agent.terminal_frame import TerminalFrame, get_frame
 from unboundcode.agent.terminal_keys import Key, KeyReader, MouseEvent, PasteEvent
 from unboundcode.agent.terminal_output import BufferedOutput
 from unboundcode.agent.terminal_screen import ScreenSelection
-from unboundcode.agent.terminal_text import block_row, clamp_index
+from unboundcode.agent.terminal_text import (
+    TAB_SIZE,
+    LayoutRow,
+    block_row,
+    box_row,
+    display_column,
+    index_at_cell,
+    layout_text,
+    locate_row,
+    scrollbar_marks,
+    scrollbar_top_for_row,
+    sticky_top,
+)
 from unboundcode.agent.transcript_view import HistoryViewer, has_conversation
 
 
@@ -78,8 +99,14 @@ REASONING_LINES = 3
 REASONING_DOCK_ROWS = 6
 # A long draft wraps instead of being clipped; the window follows the caret.
 DRAFT_MAX_ROWS = 6
-# Columns reserved on the right for the "Queue N · Alt+Q" hint.
-DRAFT_HINT_CELLS = 20
+# One wheel notch scrolls this many display rows.
+WHEEL_SCROLL_ROWS = 3
+# Hold a drag past the box this often to auto-scroll one row.
+DRAG_SCROLL_SECONDS = 0.05
+# Inner box width is console width minus border and horizontal padding.
+BOX_CHROME = 4
+# Right gutter inside the box: one margin cell plus the scrollbar cell.
+SCROLLBAR_GUTTER = 2
 # A help page opens in its own small box above the input and stays until Esc.
 REFERENCE_ROWS = 12
 REFERENCE_MIN_ROWS = 4
@@ -105,6 +132,14 @@ class QueueUIState:
     selected_id: str | None = None
     draft: str = ""
     caret: int = 0
+    # First visible wrapped draft row. ``None`` follows the caret; wheel
+    # scrolling sets an explicit top so the view can move on its own.
+    view_top: int | None = None
+    # Drag selection over the draft text (offsets into ``draft``).
+    selection: tuple[int, int] | None = None
+    anchor: int | None = None
+    # Large pastes kept in a small text file and shown as chips below.
+    attachments: tuple[PromptAttachment, ...] = ()
     notice: str = ""
     notice_until: float = 0.0
     # Animated line the renderer owns while the model is thinking.
@@ -261,7 +296,16 @@ def reasoning_height(
 def _draft_inner_width(width: int) -> int:
     """Usable width inside the bordered draft box (border + padding)."""
 
-    return max(24, width - 4)
+    return max(24, width - BOX_CHROME)
+
+
+def _draft_text_budget(content_width: int) -> int:
+    """Text-only wrap budget inside the draft box."""
+
+    return max(
+        8,
+        content_width - SCROLLBAR_GUTTER - DRAFT_PREFIX_CELLS - 1,
+    )
 
 
 def _collapsed_draft_row(
@@ -278,39 +322,28 @@ def _collapsed_draft_row(
 
 
 def _wrap_draft(text: str, width: int, first_width: int) -> list[tuple[int, str]]:
-    """Split the draft into display rows as ``(start, text)`` pairs.
+    """Display rows as ``(start, text)`` pairs (tab-safe, cached layout)."""
 
-    Rows concatenate back to ``text`` exactly, so a click can be mapped to an
-    index without a second wrap implementation. A newline from a paste starts
-    a new row instead of being rendered as a broken line inside one.
-    """
+    del first_width
+    layout = layout_text(text, max(8, width))
+    return [(row.start, row.plain) for row in layout]
 
-    width = max(8, width)
-    first_width = max(8, first_width)
-    rows: list[tuple[int, str]] = []
-    start = 0
-    total = len(text)
-    while start < total:
-        limit = first_width if not rows else width
-        newline = text.find("\n", start)
-        if newline != -1 and newline - start <= limit:
-            rows.append((start, text[start:newline]))
-            start = newline + 1
-            continue
-        end = start + limit
-        if end >= total:
-            rows.append((start, text[start:]))
-            break
-        cut = text.rfind(" ", start, end)
-        if cut > start:
-            rows.append((start, text[start : cut + 1]))
-            start = cut + 1
-        else:
-            rows.append((start, text[start:end]))
-            start = end
-    if not rows:
-        rows.append((0, ""))
-    return rows
+
+def _draft_view(
+    state: QueueUIState, content_width: int
+) -> tuple[tuple[LayoutRow, ...], int, int]:
+    """Layout rows, the first visible row, and the caret's row."""
+
+    layout = layout_text(state.draft, _draft_text_budget(content_width))
+    caret = max(0, min(len(state.draft), state.caret))
+    current = locate_row(layout, caret)[0]
+    total = len(layout)
+    max_top = max(0, total - DRAFT_MAX_ROWS)
+    if state.view_top is None:
+        top = max(0, min(current - DRAFT_MAX_ROWS + 1, max_top))
+    else:
+        top = max(0, min(state.view_top, max_top))
+    return layout, top, current
 
 
 def draft_layout(
@@ -318,39 +351,98 @@ def draft_layout(
 ) -> tuple[list[tuple[int, str]], int, int]:
     """Wrapped draft rows, the first visible row, and the caret's row."""
 
-    # One spare cell keeps the caret from spilling onto a new line; the hint
-    # reserve keeps the right column from squeezing the text. Every row also
-    # carries the prefix indent, so both first and later rows share a budget.
-    available = max(24, width - DRAFT_HINT_CELLS)
-    budget = max(8, available - DRAFT_PREFIX_CELLS - 1)
-    rows = _wrap_draft(state.draft, budget, budget)
-    caret = max(0, min(len(state.draft), state.caret))
-    current = len(rows) - 1
-    for index, (start, text) in enumerate(rows):
-        if caret <= start + len(text):
-            current = index
-            break
-    top = max(0, current - DRAFT_MAX_ROWS + 1)
+    layout, top, current = _draft_view(state, width)
+    rows = [(row.start, row.plain) for row in layout]
     return rows, top, current
+
+
+def _scroll_queue_draft(
+    state: QueueUIState, delta: int, content_width: int
+) -> QueueUIState:
+    """Scroll the draft window without moving the caret."""
+
+    layout, top, _current = _draft_view(state, content_width)
+    total = len(layout)
+    if total <= DRAFT_MAX_ROWS or delta == 0:
+        return state
+    max_top = total - DRAFT_MAX_ROWS
+    new_top = max(0, min(top + delta, max_top))
+    if new_top == top and state.view_top is not None:
+        return state
+    return replace(state, view_top=new_top)
 
 
 def _move_draft_row(state: QueueUIState, delta: int, width: int) -> QueueUIState:
     """Move the caret one display row up or down, keeping its column."""
 
-    rows, _top, current = draft_layout(state, width)
+    layout, _top, current = _draft_view(state, width)
     target = current + delta
-    if target < 0 or target >= len(rows):
+    if target < 0 or target >= len(layout):
         return state
-    start, text = rows[current]
-    column = max(0, min(len(text), state.caret - start))
-    start, text = rows[target]
-    state.caret = start + min(column, len(text))
+    caret = max(0, min(len(state.draft), state.caret))
+    column = display_column(state.draft, layout[current], caret)
+    state.caret = index_at_cell(
+        state.draft,
+        target,
+        column,
+        prefix="",
+        width=_draft_text_budget(width),
+    )
+    state.view_top = None
+    state.selection = None
+    state.anchor = None
     state.command_index = 0
     state.command_navigated = False
     state.mention_index = 0
     state.mention_navigated = False
     state.mention_dismissed = False
     return state
+
+
+def _styled_draft_row(
+    state: QueueUIState,
+    source: LayoutRow,
+    *,
+    row_index: int,
+    is_caret_row: bool,
+) -> Text:
+    """One visible draft row with prefix, caret and selection styling."""
+
+    row = Text()
+    if row_index == 0:
+        row.append(DRAFT_PREFIX, style="bold")
+    else:
+        row.append(" " * DRAFT_PREFIX_CELLS)
+    text = state.draft
+    caret = max(0, min(len(text), state.caret))
+    selection = state.selection
+    sel_start, sel_end = selection if selection is not None else (-1, -1)
+    column = source.col
+    caret_style = "reverse" if selection is None else "bold"
+    caret_glyph = "▌" if selection is None else "▏"
+    inserted = False
+    for raw in range(source.start, source.end):
+        if is_caret_row and not inserted and caret == raw:
+            row.append(caret_glyph, style=caret_style)
+            inserted = True
+        char = text[raw]
+        if char == "\t":
+            span = TAB_SIZE - (column % TAB_SIZE)
+            display = " " * span
+        else:
+            span = cell_len(char) or 1
+            display = char
+        style = (
+            "reverse"
+            if selection is not None and sel_start <= raw < sel_end
+            else ""
+        )
+        if display:
+            row.append(display, style=style)
+        column += span
+    if is_caret_row and not inserted and caret == source.end:
+        row.append(caret_glyph, style=caret_style)
+    return row
 
 
 def _command_query(state: QueueUIState) -> str:
@@ -493,13 +585,31 @@ def _is_printable(key: str) -> bool:
 
 
 def _paste_draft(state: QueueUIState, text: str) -> QueueUIState:
-    """Insert pasted text at the caret; its newlines stay inside one draft."""
+    """Insert pasted text at the caret; its newlines stay inside one draft.
+
+    Large pastes become a small text file plus a placeholder token so the
+    dock never redraws a huge block on every repaint.
+    """
 
     if not text:
         return state
-    caret = max(0, min(len(state.draft), state.caret))
-    state.draft = state.draft[:caret] + text + state.draft[caret:]
-    state.caret = caret + len(text)
+    if state.selection is not None:
+        start, end = state.selection
+    else:
+        start = end = max(0, min(len(state.draft), state.caret))
+    inserted = text
+    attachments = state.attachments
+    if should_attach(text, state.draft):
+        attachment = create_attachment(text, attachments)
+        if attachment is not None:
+            inserted = attachment.token
+            attachments = (*attachments, attachment)
+    state.draft = state.draft[:start] + inserted + state.draft[end:]
+    state.caret = start + len(inserted)
+    state.attachments = prune_attachments(state.draft, attachments)
+    state.selection = None
+    state.anchor = None
+    state.view_top = None
     return state
 
 
@@ -513,6 +623,54 @@ def _run_scroll_view(
 
 
 def reduce_queue_key(
+    state: QueueUIState,
+    queue: PromptQueue,
+    key: str | PasteEvent,
+    *,
+    now: float | None = None,
+    width: int | None = None,
+    history: PromptHistory | None = None,
+) -> QueueUIState:
+    """Apply one key and keep the draft window on the caret when needed."""
+
+    next_state = _reduce_queue_key_impl(
+        state,
+        queue,
+        key,
+        now=now,
+        width=width,
+        history=history,
+    )
+    if (
+        width is not None
+        and next_state is not state
+        and (
+            next_state.draft != state.draft
+            or next_state.caret != state.caret
+        )
+    ):
+        content_width = _draft_inner_width(width)
+        budget = _draft_text_budget(content_width)
+        old_top = _draft_view(state, content_width)[1]
+        new_layout = layout_text(next_state.draft, budget)
+        new_caret = max(0, min(len(next_state.draft), next_state.caret))
+        new_row = locate_row(new_layout, new_caret)[0]
+        new_top = sticky_top(
+            old_top, new_row, len(new_layout), DRAFT_MAX_ROWS
+        )
+        next_state = replace(
+            next_state,
+            view_top=new_top,
+            selection=None,
+            anchor=None,
+            attachments=prune_attachments(
+                next_state.draft, next_state.attachments
+            ),
+        )
+    return next_state
+
+
+def _reduce_queue_key_impl(
     state: QueueUIState,
     queue: PromptQueue,
     key: str | PasteEvent,
@@ -575,6 +733,10 @@ def _reduce_collapsed(
             return state
         state.draft = ""
         state.caret = 0
+        state.attachments = ()
+        state.selection = None
+        state.anchor = None
+        state.view_top = None
         state.command_index = 0
         state.command_navigated = False
         if history is not None:
@@ -584,6 +746,9 @@ def _reduce_collapsed(
         text = state.draft
         if not text.strip():
             return state
+        expanded_text = expand_attachments(
+            text, prune_attachments(text, state.attachments)
+        )
         stripped = text.strip()
         single_line = "\n" not in stripped
         if stripped.startswith("/") and single_line:
@@ -632,14 +797,18 @@ def _reduce_collapsed(
                 state.mention_index = 0
                 state.mention_navigated = False
                 return state
-        prompt = queue.add(text)
+        prompt = queue.add(expanded_text)
         if prompt is None:
             _notify(state, "Queue is full (100 prompts); send this one after the turn.", now)
             return state
         if history is not None:
-            history.remember(text)
+            history.remember(expanded_text)
         state.draft = ""
         state.caret = 0
+        state.attachments = ()
+        state.selection = None
+        state.anchor = None
+        state.view_top = None
         _notify(state, f"Queued ({queue.count()} in queue): {_preview(text)}", now)
         return state
     matches = _command_matches(state)
@@ -712,6 +881,10 @@ def _reduce_collapsed(
         if recalled is not None:
             state.draft = recalled
             state.caret = len(recalled)
+            state.attachments = ()
+            state.selection = None
+            state.anchor = None
+            state.view_top = None
             state.command_index = 0
             state.command_navigated = False
             state.mention_index = 0
@@ -729,6 +902,10 @@ def _reduce_collapsed(
     if key == "ctrl_u":
         state.draft = ""
         state.caret = 0
+        state.attachments = ()
+        state.selection = None
+        state.anchor = None
+        state.view_top = None
         return state
     if key == "ctrl_a":
         state.caret = 0
@@ -946,51 +1123,70 @@ def render_dock(
         # The input row stays on screen for the whole turn, even when nothing
         # has been typed yet: the box is where the user queues their next
         # prompt or runs a command, not a notice that appears on first keypress.
-        # Bordered, fixed-height box (mirrors the idle prompt): border rows
-        # plus both always-reserved hint rows, so scrolling/typing never
-        # resizes it or shifts rows under a stationary mouse.
-        line = Table.grid(expand=True)
-        line.add_column(ratio=1)
-        line.add_column(justify="right", no_wrap=True, vertical="top")
-        left = Text(no_wrap=True)
-        rows, top, current_row = draft_layout(state, _draft_inner_width(columns))
-        last = min(len(rows), top + DRAFT_MAX_ROWS)
-        # Fixed-height block (mirrors the idle prompt): both hint rows are
-        # always reserved, blank when nothing is hidden on that side, so
-        # scrolling never shifts the rows under a stationary mouse.
-        if top:
-            hidden = "line" if top == 1 else "lines"
-            left.append(f"  … {top} earlier {hidden}\n", style="dim")
-        else:
-            left.append("\n")
-        for index in range(top, last):
-            start, text = rows[index]
-            left.append(
-                DRAFT_PREFIX if index == 0 else " " * DRAFT_PREFIX_CELLS,
-                style="bold",
+        # Every row is fitted to the box width by hand so text stays flush
+        # left at any terminal size and the scrollbar sits on the right edge.
+        content_width = _draft_inner_width(columns)
+        budget = _draft_text_budget(content_width)
+        layout = layout_text(state.draft, budget)
+        total_rows = len(layout)
+        caret = max(0, min(len(state.draft), state.caret))
+        current_row = locate_row(layout, caret)[0]
+        if state.view_top is None:
+            top = max(
+                0,
+                min(
+                    current_row - DRAFT_MAX_ROWS + 1,
+                    max(0, total_rows - DRAFT_MAX_ROWS),
+                ),
             )
-            if index == current_row:
-                offset = max(0, min(len(text), state.caret - start))
-                left.append(text[:offset])
-                left.append("▌", style="reverse")
-                left.append(text[offset:])
-            else:
-                left.append(text)
-            if index != last - 1:
-                left.append("\n")
-        hidden = len(rows) - last
+        else:
+            top = max(
+                0, min(state.view_top, max(0, total_rows - DRAFT_MAX_ROWS))
+            )
+        last = min(total_rows, top + DRAFT_MAX_ROWS)
+        visible_count = max(1, last - top)
+        marks = (
+            scrollbar_marks(top, total_rows, visible_count)
+            if total_rows > DRAFT_MAX_ROWS
+            else []
+        )
+        box: list[Text] = []
+        if top:
+            noun = "line" if top == 1 else "lines"
+            earlier = Text(f"  … {top} earlier {noun}", style="dim")
+        else:
+            earlier = Text("")
+        box.append(box_row(earlier, content_width))
+        for index in range(top, last):
+            styled = _styled_draft_row(
+                state,
+                layout[index],
+                row_index=index,
+                is_caret_row=(index == current_row),
+            )
+            offset = index - top
+            bar = marks[offset] if offset < len(marks) else ""
+            box.append(box_row(styled, content_width, bar))
+        hidden = total_rows - last
         if hidden:
             noun = "line" if hidden == 1 else "lines"
-            left.append(f"\n  … {hidden} later {noun}", style="dim")
+            later = Text(f"  … {hidden} later {noun}", style="dim")
+        elif not state.draft:
+            later = Text(" type a prompt, or / for commands", style="dim")
         else:
-            left.append("\n")
-        if not state.draft:
-            left.append(" type a prompt, or / for commands", style="dim")
-        line.add_row(
-            left, Text(f"Queue {count} · Alt+Q", style="dim", no_wrap=True)
-        )
+            later = Text("")
+        box.append(box_row(later, content_width))
+        for item in prune_attachments(state.draft, state.attachments):
+            label = Text(f"  {attachment_summary(item)}", style="dim cyan")
+            box.append(box_row(label, content_width))
         parts.append(
-            Panel(line, border_style="cyan", padding=(0, 1))
+            Panel(
+                Group(*box),
+                title=Text(f"Queue {count} · Alt+Q", style="dim"),
+                title_align="right",
+                border_style="cyan",
+                padding=(0, 1),
+            )
         )
     else:
         rows = Table.grid(padding=(0, 1))
@@ -1045,6 +1241,10 @@ def render_dock(
             )
             draft.append(state.draft.replace("\n", " ⏎ "), style="dim")
             parts.append(draft)
+        for item in prune_attachments(state.draft, state.attachments):
+            parts.append(
+                Text(f"  {attachment_summary(item)}", style="dim cyan")
+            )
 
     # Below the input so they never move the draft row the click mapping uses.
     info = model_info()
@@ -1119,6 +1319,14 @@ class QueueDock:
 
         if self._frame is not None:
             return self._frame.bottom_rows
+        # The frame may have appeared after this dock started (or the dock
+        # was never started): its bottom block is still the painted block,
+        # so its height is the right geometry — returning 0 here made the
+        # framed wheel claim fail and routed wheel events to the frame,
+        # which swallowed them (prompt scrolling dead in queue mode).
+        frame = get_frame()
+        if frame is not None and frame.active:
+            return frame.bottom_rows
         live = self.live
         if live is None:
             return 0
@@ -1241,6 +1449,12 @@ class QueueInputSession:
         self.history_partial = False
         self._browse_task: asyncio.Task[None] | None = None
         self._browse_stop: threading.Event | None = None
+        # Draft drag selection and its edge auto-scroll timer.
+        self._dragging_draft = False
+        self._draft_drag_row: int | None = None
+        self._draft_drag_x = 0
+        self._draft_drag_handle: asyncio.TimerHandle | None = None
+        self._dragging_scrollbar = False
 
     @property
     def enabled(self) -> bool:
@@ -1264,6 +1478,7 @@ class QueueInputSession:
         if self._running or self._disabled:
             return
         self._mouse_released = False
+        self._stop_draft_drag()
         try:
 
             self._loop = asyncio.get_running_loop()
@@ -1517,6 +1732,10 @@ class QueueInputSession:
             # the draft so it cannot later be queued as a prompt.
             self.state.draft = ""
             self.state.caret = 0
+            self.state.attachments = ()
+            self.state.selection = None
+            self.state.anchor = None
+            self.state.view_top = None
             self.state.command_index = 0
             self.state.command_navigated = False
             self.state.notice = ""
@@ -1604,6 +1823,10 @@ class QueueInputSession:
         if not self.state.draft.strip():
             self.state.draft = ""
             self.state.caret = 0
+            self.state.attachments = ()
+            self.state.selection = None
+            self.state.anchor = None
+            self.state.view_top = None
             return "idle"
         self._hold_mode = True
         self._hold_result = ""
@@ -1619,13 +1842,24 @@ class QueueInputSession:
         if result == "discard":
             self.state.draft = ""
             self.state.caret = 0
+            self.state.attachments = ()
+            self.state.selection = None
+            self.state.anchor = None
+            self.state.view_top = None
             self.input_history.reset()
         return result
 
     def take_draft(self) -> str:
-        text = self.state.draft
+        raw = self.state.draft
+        text = expand_attachments(
+            raw, prune_attachments(raw, self.state.attachments)
+        )
         self.state.draft = ""
         self.state.caret = 0
+        self.state.attachments = ()
+        self.state.selection = None
+        self.state.anchor = None
+        self.state.view_top = None
         # This draft was submitted with Enter from the hold prompt; the
         # normal reducer path records the others.
         if text.strip():
@@ -1728,6 +1962,213 @@ class QueueInputSession:
         if self._running and not self._suspended:
             self._refresh()
 
+    def _cancel_draft_drag_timer(self) -> None:
+        handle, self._draft_drag_handle = self._draft_drag_handle, None
+        if handle is not None:
+            handle.cancel()
+
+    def _stop_draft_drag(self) -> None:
+        self._cancel_draft_drag_timer()
+        self._dragging_draft = False
+        self._dragging_scrollbar = False
+        self._draft_drag_row = None
+
+    def _event_dock_row(
+        self,
+        event: MouseEvent,
+        framed: bool,
+        frame: TerminalFrame | None,
+        height: int,
+    ) -> int | None:
+        if framed:
+            assert frame is not None
+            return event.y - 1 - frame.bottom_top
+        return block_row(event.y, event.cursor_row, height)
+
+    def _draft_view_now(
+        self,
+    ) -> tuple[tuple[LayoutRow, ...], int, int, int, int, int, int]:
+        width = self.console.width
+        content_width = _draft_inner_width(width)
+        budget = _draft_text_budget(content_width)
+        layout = layout_text(self.state.draft, budget)
+        total = len(layout)
+        caret = max(0, min(len(self.state.draft), self.state.caret))
+        current = locate_row(layout, caret)[0]
+        if self.state.view_top is None:
+            top = max(
+                0,
+                min(
+                    current - DRAFT_MAX_ROWS + 1,
+                    max(0, total - DRAFT_MAX_ROWS),
+                ),
+            )
+        else:
+            top = max(
+                0, min(self.state.view_top, max(0, total - DRAFT_MAX_ROWS))
+            )
+        last = min(total, top + DRAFT_MAX_ROWS)
+        visible = max(1, last - top)
+        draft_row = _collapsed_draft_row(
+            self.state, width, self.console.height
+        )
+        return (
+            layout,
+            top,
+            visible,
+            total,
+            draft_row,
+            content_width,
+            budget,
+        )
+
+    def _draft_drag_update(
+        self, row: int, x: int, *, repeat: bool = False
+    ) -> None:
+        (
+            layout,
+            top,
+            visible,
+            total,
+            draft_row,
+            content_width,
+            budget,
+        ) = self._draft_view_now()
+        del layout, content_width
+        offset = row - draft_row
+        new_top = top
+        if offset < 0:
+            step = 1 if repeat else max(1, min(WHEEL_SCROLL_ROWS, -offset))
+            new_top = max(0, top - step)
+            target_row = new_top
+        elif offset >= visible:
+            step = (
+                1
+                if repeat
+                else max(1, min(WHEEL_SCROLL_ROWS, offset - visible + 1))
+            )
+            max_top = max(0, total - DRAFT_MAX_ROWS)
+            new_top = min(max_top, top + step)
+            shown = min(min(total, DRAFT_MAX_ROWS), total - new_top)
+            target_row = new_top + max(1, shown) - 1
+        else:
+            target_row = top + offset
+        column = max(0, x - 2 - DRAFT_PREFIX_CELLS)
+        index = index_at_cell(
+            self.state.draft,
+            target_row,
+            column,
+            prefix="",
+            width=budget,
+        )
+        anchor = self.state.anchor
+        if anchor is None:
+            anchor = index
+        start, end = sorted((anchor, index))
+        self.state.selection = (start, end) if start != end else None
+        self.state.caret = index
+        self.state.view_top = new_top
+        self.state.notice = ""
+
+    def _schedule_draft_drag_timer(self) -> None:
+        if self._draft_drag_handle is not None or not self._dragging_draft:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._draft_drag_handle = loop.call_later(
+            DRAG_SCROLL_SECONDS, self._draft_drag_tick
+        )
+
+    def _draft_drag_tick(self) -> None:
+        self._draft_drag_handle = None
+        if not self._dragging_draft or self._draft_drag_row is None:
+            return
+        _layout, _top, visible, _total, draft_row, _cw, _budget = (
+            self._draft_view_now()
+        )
+        offset = self._draft_drag_row - draft_row
+        if 0 <= offset < visible:
+            return
+        self._draft_drag_update(
+            self._draft_drag_row, self._draft_drag_x, repeat=True
+        )
+        self._refresh()
+        self._schedule_draft_drag_timer()
+
+    def _handle_draft_drag_event(
+        self,
+        event: MouseEvent,
+        framed: bool,
+        frame: TerminalFrame | None,
+        row: int | None,
+    ) -> None:
+        if event.action == "drag":
+            if row is not None:
+                self._draft_drag_row = row
+                self._draft_drag_x = event.x - 1
+            if self._draft_drag_row is None:
+                return
+            self._draft_drag_update(
+                self._draft_drag_row, self._draft_drag_x
+            )
+            _layout, _top, visible, _total, draft_row, _cw, _budget = (
+                self._draft_view_now()
+            )
+            offset = self._draft_drag_row - draft_row
+            if offset < 0 or offset >= visible:
+                self._schedule_draft_drag_timer()
+            else:
+                self._cancel_draft_drag_timer()
+            self._refresh()
+            return
+        self._cancel_draft_drag_timer()
+        self._dragging_draft = False
+        self._draft_drag_row = None
+        if self.state.selection is not None:
+            start, end = self.state.selection
+            copied = self.state.draft[start:end]
+            if copied:
+                stream = self.console.file
+                if framed and frame is not None:
+                    real = frame.output_stream
+                    if real is not None:
+                        stream = real
+                copy_text(copied, stream=stream)
+                _notify(
+                    self.state,
+                    f"Copied {len(copied)} characters",
+                    time.monotonic(),
+                )
+        self._refresh()
+
+    def _handle_scrollbar_drag_event(
+        self,
+        event: MouseEvent,
+        row: int | None,
+    ) -> None:
+        if event.action == "release":
+            self._dragging_scrollbar = False
+            return
+        (
+            _layout,
+            _top,
+            visible,
+            total,
+            draft_row,
+            _cw,
+            _budget,
+        ) = self._draft_view_now()
+        if row is None:
+            return
+        hit = max(0, min(visible - 1, row - draft_row))
+        self.state.view_top = scrollbar_top_for_row(
+            hit, total, min(total, DRAFT_MAX_ROWS)
+        )
+        self.state.notice = ""
+        self._refresh()
+
     def _handle_mouse(self, event: MouseEvent) -> None:
         """Route a click inside the dock's painted block or select text."""
 
@@ -1735,31 +2176,37 @@ class QueueInputSession:
         framed = (
             frame is not None and frame.active and not self._suspended
         )
-        # The frame paints the highlight from its row model; the console
-        # attribute overlay is only needed when there is no frame.
         self._screen_selection.set_highlight(not framed)
+        width = self.console.width
+        height = self.dock.height
+        row = self._event_dock_row(event, framed, frame, height)
         if framed and event.action == "wheel" and not self.state.expanded:
             # Wheel anywhere over the dock block belongs to the dock: it
-            # scrolls the draft (caret follows), and at the draft's edges it
-            # simply does nothing. The frame must never see wheel events
-            # from over the dock, or the chat behind it scrolls while the
-            # reader is aiming at the prompt. Claiming the whole block —
-            # not just the draft rows — makes the target insensitive to
-            # exact row geometry while the block repaints.
+            # scrolls the draft view without moving the caret; at the edges
+            # it does nothing. The frame must never see wheel events from
+            # over the dock, or the chat behind it scrolls.
             assert frame is not None
             candidate = event.y - 1 - frame.bottom_top
-            height = self.dock.height
-            if 0 <= candidate < height:
+            block_height = frame.bottom_rows
+            if 0 <= candidate < block_height:
                 if self.state.draft:
-                    self.state = reduce_queue_key(
+                    before = self.state
+                    self.state = _scroll_queue_draft(
                         self.state,
-                        self.queue,
-                        "up" if event.wheel > 0 else "down",
-                        width=self.console.width,
-                        history=self.input_history,
+                        -WHEEL_SCROLL_ROWS
+                        if event.wheel > 0
+                        else WHEEL_SCROLL_ROWS,
+                        _draft_inner_width(width),
                     )
-                    self._refresh()
+                    if self.state != before:
+                        self._refresh()
                 return
+        if self._dragging_draft and event.action in ("drag", "release"):
+            self._handle_draft_drag_event(event, framed, frame, row)
+            return
+        if self._dragging_scrollbar and event.action in ("drag", "release"):
+            self._handle_scrollbar_drag_event(event, row)
+            return
         if framed:
             assert frame is not None
             if frame.handle_mouse(event):
@@ -1772,21 +2219,21 @@ class QueueInputSession:
                 return
             if not framed and not self.state.expanded:
                 # Unframed: wheel anywhere over the dock block belongs to
-                # the dock (scrolls the draft; a no-op at its edges and over
-                # the dock's other rows), never to the terminal's scrollback
-                # behind it.
+                # the dock, never to the terminal's scrollback behind it.
                 dock_height = self.dock.height
                 candidate = block_row(event.y, event.cursor_row, dock_height)
                 if candidate is not None and 0 <= candidate < dock_height:
                     if self.state.draft:
-                        self.state = reduce_queue_key(
+                        before = self.state
+                        self.state = _scroll_queue_draft(
                             self.state,
-                            self.queue,
-                            "up" if event.wheel > 0 else "down",
-                            width=self.console.width,
-                            history=self.input_history,
+                            -WHEEL_SCROLL_ROWS
+                            if event.wheel > 0
+                            else WHEEL_SCROLL_ROWS,
+                            _draft_inner_width(width),
                         )
-                        self._refresh()
+                        if self.state != before:
+                            self._refresh()
                     return
             if not framed and self.state.expanded:
                 # Expanded queue: wheel over the dock block is the dock's,
@@ -1810,19 +2257,9 @@ class QueueInputSession:
             if callable(release) and release():
                 self._mouse_released = True
             return
-        height = self.dock.height
-        if framed:
-            # The dock is the frame's bottom block: its first row is where
-            # the frame last painted it, not a Live cursor anchor (there is
-            # no Live cursor in frame mode, so block_row cannot place it).
-            assert frame is not None
-            candidate = event.y - 1 - frame.bottom_top
-        else:
-            candidate = block_row(event.y, event.cursor_row, height)
-        inside = candidate is not None and 0 <= candidate < height
-        row = candidate if candidate is not None else -1
-        width = self.console.width
+        inside = row is not None and 0 <= row < height
         if inside:
+            assert row is not None
             terminal_height = self.console.height
             block = reasoning_height(self.state, width, terminal_height)
             if block and 0 <= row < block:
@@ -1837,25 +2274,57 @@ class QueueInputSession:
                 # not also act as a transcript selection anchor.
                 self.state.last_view_key_at = time.monotonic()
                 return
-            draft_row = _collapsed_draft_row(self.state, width, terminal_height)
-            if self.state.draft and event.action in ("press", "drag"):
-                rows, top, _ = draft_layout(
-                    self.state, _draft_inner_width(width)
-                )
-                visible = min(len(rows) - top, DRAFT_MAX_ROWS)
-                # _collapsed_draft_row already includes the top border and
-                # earlier-hint rows above the first draft row.
-                hit = row - draft_row
-                if 0 <= hit < visible:
-                    start, text = rows[top + hit]
-                    self.state.caret = start + clamp_index(
-                        text,
-                        max(0, event.x - 1 - 2),
-                        prefix_cells=DRAFT_PREFIX_CELLS,
+            (
+                _layout,
+                top,
+                visible,
+                total,
+                draft_row,
+                _content_width,
+                budget,
+            ) = self._draft_view_now()
+            hit = row - draft_row
+            if 0 <= hit < visible and event.action == "press" and event.button == 0:
+                x = event.x - 1
+                if total > DRAFT_MAX_ROWS and x >= width - 3:
+                    self._stop_draft_drag()
+                    self._dragging_scrollbar = True
+                    self.state.selection = None
+                    self.state.anchor = None
+                    self.state.view_top = scrollbar_top_for_row(
+                        hit, total, min(total, DRAFT_MAX_ROWS)
                     )
+                    self.state.notice = ""
                     self._refresh()
+                    return
+                if x >= width - 3:
+                    return
+                column = max(0, x - 2 - DRAFT_PREFIX_CELLS)
+                index = index_at_cell(
+                    self.state.draft,
+                    top + hit,
+                    column,
+                    prefix="",
+                    width=budget,
+                )
+                self._cancel_draft_drag_timer()
+                self.state.caret = index
+                self.state.anchor = index
+                self.state.selection = None
+                self.state.view_top = top
+                self.state.notice = ""
+                self._dragging_draft = True
+                self._draft_drag_row = row
+                self._draft_drag_x = x
+                self._refresh()
             return
-        if event.cursor_row is not None and height > 0 and row >= 0:
+        if (
+            not framed
+            and event.cursor_row is not None
+            and height > 0
+            and row is not None
+            and row >= 0
+        ):
             # Inside the terminal's viewport but below the dock: nothing to do.
             return
         if event.action == "press" and event.button == 0:
@@ -1979,6 +2448,7 @@ class QueueInputSession:
             return
         self._suspended = True
         self._mouse_released = False
+        self._stop_draft_drag()
         # A permission prompt needs the terminal back; close the history view
         # rather than letting two readers race for the same keys.
         if self._browse_stop is not None:
@@ -1991,6 +2461,7 @@ class QueueInputSession:
             return
         self._suspended = False
         self._mouse_released = False
+        self._stop_draft_drag()
         try:
             if not self._start_reader():
                 raise RuntimeError("raw key input is unavailable")
@@ -2036,6 +2507,7 @@ class QueueInputSession:
         if self._browse_stop is not None:
             self._browse_stop.set()
         self._mouse_released = False
+        self._stop_draft_drag()
         # A stop is a full teardown: a later start() must not inherit a hold
         # or suspension, or permission prompts would bypass the guard.
         self._hold_mode = False
@@ -2074,6 +2546,7 @@ class QueueInputSession:
         if self._hold_mode:
             self._finish_hold("discard")
         self._mouse_released = False
+        self._stop_draft_drag()
         self._disabled = True
         self._running = False
         self.state.expanded = False

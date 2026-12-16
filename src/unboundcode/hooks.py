@@ -135,7 +135,13 @@ class HooksEngine:
         self._raw_hooks: list[dict[str, Any]] = []
         self._load_hooks()
         self.fingerprint = hooks_fingerprint(self._raw_hooks, self.project_path)
-        self.trusted = is_project_trusted(self.project_path, self.fingerprint)
+
+    @property
+    def trusted(self) -> bool:
+        """Live check so /trust and hook script edits apply without a restart."""
+
+        current = hooks_fingerprint(self._raw_hooks, self.project_path)
+        return is_project_trusted(self.project_path, current)
 
     def _load_hooks(self) -> None:
         """Load hooks from configuration file."""

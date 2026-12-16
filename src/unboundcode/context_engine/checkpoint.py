@@ -216,7 +216,13 @@ def is_checkpoint_content(text: str | None) -> bool:
 
 
 def find_previous_checkpoint(messages: Iterable[Any]) -> str | None:
-    """Return the most recent rendered checkpoint message, if any."""
+    """Return the most recent rendered checkpoint message, if any.
+
+    N6: kept only for boundary detection. Compaction must use the persisted
+    checkpoint, never a message that merely looks like one — a tool result
+    or injected text starting with ``<unboundcode-checkpoint`` would
+    otherwise be trusted as the previous checkpoint.
+    """
 
     found = None
     for message in messages:

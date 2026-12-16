@@ -183,9 +183,14 @@ def parse_batch_journal(
 def _git(
     root: Path, args: list[str], *, binary: bool = False
 ) -> bytes | str | None:
+    from unboundcode.binaries import resolve_binary
+
+    git = resolve_binary("git", workspace=root)
+    if git is None:
+        return None
     try:
         completed = subprocess.run(
-            ["git", "-C", str(root), *args],
+            [git, "-C", str(root), *args],
             capture_output=True,
             text=not binary,
             encoding=None if binary else "utf-8",

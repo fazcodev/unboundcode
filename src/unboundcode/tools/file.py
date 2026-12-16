@@ -524,7 +524,7 @@ class FileDeleteTool(Tool):
         return (
             "Delete a file or directory by moving it into the recoverable trash "
             "(~/.unboundcode/trash) instead of unlinking it. The result reports the "
-            "trash path. Trash items older than 30 days are purged when a delete runs. "
+            "trash path. Trash items older than 30 days are purged at startup and on delete. "
             "Directories require recursive=true. Checkpoint capture runs "
             "before the move, so the deletion is also covered by rollback."
         )

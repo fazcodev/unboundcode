@@ -292,10 +292,12 @@ class MCPClient:
             raise FileNotFoundError(
                 f"MCP command '{config.command}' was not found in PATH"
             )
-        # M4: warn when npx runs an unpinned package with -y.
-        if os.path.basename(resolved).lower().startswith("npx") and "-y" in config.args:
+        # M4: warn when npx runs an unpinned package with -y/--yes.
+        if os.path.basename(resolved).lower().startswith("npx") and any(
+            flag in config.args for flag in ("-y", "--yes")
+        ):
             for index, arg in enumerate(config.args):
-                if arg == "-y" and index + 1 < len(config.args):
+                if arg in ("-y", "--yes") and index + 1 < len(config.args):
                     package = str(config.args[index + 1])
                     if package and not package.startswith("-"):
                         spec = package.rsplit("/", 1)[-1]
@@ -491,7 +493,6 @@ def create_mcp_config_template() -> str:
     return """# MCP Server Configuration for UnboundCode
 # Add your MCP servers here
 
-servers:
 # Pin an exact package version after the package name (for example pkg@1.2.3).
 # Running `npx -y` without a version prints a warning and can run new code later.
 

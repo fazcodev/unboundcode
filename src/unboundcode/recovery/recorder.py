@@ -69,9 +69,14 @@ def _stat_mode(path: Path) -> int:
 def _git_output(
     root: Path, args: list[str], *, binary: bool = False
 ) -> bytes | str | None:
+    from unboundcode.binaries import resolve_binary
+
+    git = resolve_binary("git", workspace=root)
+    if git is None:
+        return None
     try:
         completed = subprocess.run(
-            ["git", "-C", str(root), *args],
+            [git, "-C", str(root), *args],
             capture_output=True,
             text=not binary,
             encoding=None if binary else "utf-8",
@@ -253,9 +258,14 @@ def _head_refs(
     # §C12: size every object before reading any of it, so a `git checkout`
     # across large binaries or thousands of files obeys the same limits as a
     # capture instead of loading everything into memory.
+    from unboundcode.binaries import resolve_binary
+
+    git = resolve_binary("git", workspace=root)
+    if git is None:
+        return {}, failed | set(tree), {}, False
     try:
         checked = subprocess.run(
-            ["git", "-C", str(root), "cat-file", "--batch-check"],
+            [git, "-C", str(root), "cat-file", "--batch-check"],
             input=("\n".join(shas) + "\n").encode("ascii"),
             capture_output=True,
             timeout=60,
@@ -310,9 +320,14 @@ def _head_refs(
         by_sha.setdefault(sha, []).append(path)
         modes[path] = mode
     shas = sorted(by_sha)
+    from unboundcode.binaries import resolve_binary
+
+    git = resolve_binary("git", workspace=root)
+    if git is None:
+        return {}, failed | set(accepted), skipped, partial
     try:
         completed = subprocess.run(
-            ["git", "-C", str(root), "cat-file", "--batch"],
+            [git, "-C", str(root), "cat-file", "--batch"],
             input=("\n".join(shas) + "\n").encode("ascii"),
             capture_output=True,
             timeout=60,
@@ -417,12 +432,17 @@ def _walk_nongit(
 
 def _git_info(worktree: Path) -> dict[str, Any]:
     info: dict[str, Any] = {}
+    from unboundcode.binaries import resolve_binary
+
+    git = resolve_binary("git", workspace=worktree)
+    if git is None:
+        return info
     try:
         # One subprocess instead of two: the second output line is the full
         # branch ref, or "HEAD" for a detached head. A full ref avoids the
         # shortened/ambiguous names `--abbrev-ref` can return.
         completed = subprocess.run(
-            ["git", "-C", str(worktree), "rev-parse", "HEAD", "--symbolic-full-name", "HEAD"],
+            [git, "-C", str(worktree), "rev-parse", "HEAD", "--symbolic-full-name", "HEAD"],
             capture_output=True,
             text=True,
             encoding="utf-8",

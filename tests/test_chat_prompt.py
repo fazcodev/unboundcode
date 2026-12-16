@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from rich.console import Console
 
-from unboundcode.agent import chat_prompt
+from unboundcode.agent import chat_prompt, prompt_attachment
 from unboundcode.agent.chat_prompt import (
     Pointer,
     PromptState,
@@ -454,11 +454,12 @@ def _render(renderable: object) -> str:
 
 
 def _caret_row(state: PromptState) -> int:
+    # Text-only layout (hanging indent): measure without the prefix fold.
     return caret_cell(
         state.text,
         state.caret,
-        prefix=chat_prompt.PROMPT_PREFIX,
-        width=chat_prompt._inner_width(80),
+        prefix="",
+        width=chat_prompt._text_budget(80),
     )[0]
 
 
@@ -578,11 +579,19 @@ def _framed_read_line(monkeypatch, keys, frame: _FakeFrame, **kwargs) -> str:
 def test_framed_wheel_over_a_long_prompt_scrolls_the_prompt(monkeypatch) -> None:
     """Regression: the frame ate every wheel event for chat scrolling, so
     wheel-over-prompt never reached the prompt. A wrapped prompt must now
-    claim the wheel before the frame sees it."""
+    claim the wheel before the frame sees it and scroll the view while the
+    caret stays put."""
     text = " ".join(f"word{index}" for index in range(80))
     frame = _FakeFrame(bottom_top=20, bottom_rows=8)
-    # Wheel-up over the prompt block (screen row 22 -> block row 1), then a
-    # marker: it must land one row above the end, not at the end.
+    calls: list[tuple[int, int | None]] = []
+    original = chat_prompt._scroll_prompt
+
+    def spy(state, delta, width):
+        updated = original(state, delta, width)
+        calls.append((delta, updated.view_top))
+        return updated
+
+    monkeypatch.setattr(chat_prompt, "_scroll_prompt", spy)
     keys: list[object] = [
         PasteEvent(text),
         MouseEvent("wheel", 5, 22, wheel=1),
@@ -590,8 +599,8 @@ def test_framed_wheel_over_a_long_prompt_scrolls_the_prompt(monkeypatch) -> None
         "enter",
     ]
     result = _framed_read_line(monkeypatch, keys, frame)
-    assert "Z" in result
-    assert not result.endswith("Z")
+    assert result == text + "Z"
+    assert calls and calls[0][0] == -chat_prompt.WHEEL_SCROLL_ROWS
     assert frame.consumed_mouse == []
 
 
@@ -674,8 +683,8 @@ def test_framed_pgup_still_scrolls_the_chat_for_a_short_prompt(monkeypatch) -> N
 
 
 def test_wheel_over_the_prompt_scrolls_a_long_prompt(monkeypatch) -> None:
-    """Wheel-up over the prompt block moves the caret up a row instead of
-    handing the wheel to the terminal; typing then continues there."""
+    """Wheel-up over the prompt block scrolls the view instead of handing
+    the wheel to the terminal; the caret stays at the end."""
     text = " ".join(f"word{index}" for index in range(80))
 
     class Reader:
@@ -700,7 +709,16 @@ def test_wheel_over_the_prompt_scrolls_a_long_prompt(monkeypatch) -> None:
             return True
 
     # Type the long text first (via paste), then wheel up over the prompt,
-    # then type a marker: it must land one row up, not at the end.
+    # then type a marker: the caret stays at the end and the view scrolled.
+    calls: list[tuple[int, int | None]] = []
+    original = chat_prompt._scroll_prompt
+
+    def spy(state, delta, width):
+        updated = original(state, delta, width)
+        calls.append((delta, updated.view_top))
+        return updated
+
+    monkeypatch.setattr(chat_prompt, "_scroll_prompt", spy)
     keys: list[object] = [
         PasteEvent(text),
         MouseEvent("wheel", 5, 1, wheel=1, cursor_row=7),
@@ -712,10 +730,8 @@ def test_wheel_over_the_prompt_scrolls_a_long_prompt(monkeypatch) -> None:
     console = Console(file=StringIO(), force_terminal=True, width=80)
 
     result = chat_prompt.read_line(console)
-    assert result.startswith(text[:10])
-    assert "Z" in result
-    # The marker was inserted one row above the end, so text follows it.
-    assert not result.endswith("Z")
+    assert result == text + "Z"
+    assert calls and calls[0][0] == -chat_prompt.WHEEL_SCROLL_ROWS
 
 
 def test_esc_clears_the_whole_draft_in_one_press() -> None:
@@ -769,6 +785,26 @@ def test_prompt_block_height_is_stable_under_scrolling() -> None:
     assert height(PromptState()) == height(PromptState(text="hi", caret=2))
 
 
+def test_clicking_every_visible_row_at_maximum_size_places_the_caret() -> None:
+    """Regression: at maximum box size (full window, scrolled), clicking a
+    visible input row must place the caret on that row's text — every row,
+    not just the first ones. Rows are block-relative (border + hint lead)."""
+    text = " ".join(f"word{index}" for index in range(200))
+    state = PromptState(text=text, caret=len(text))
+    lead, visible = chat_prompt._prompt_block_geometry(state, 80)
+    assert visible == chat_prompt.PROMPT_MAX_ROWS
+    carets = []
+    for offset in range(visible):
+        after = reduce_prompt_mouse(
+            state, Pointer("press", lead + offset, 10, 0), width=80
+        )
+        carets.append(after.caret)
+    # Each row lands further into the text than the previous one.
+    assert carets == sorted(carets)
+    assert len(set(carets)) == visible
+    assert carets[0] < len(text)
+
+
 def test_read_line_stops_when_an_interrupt_asks_it_to(monkeypatch) -> None:
     stop = threading.Event()
     stop.set()
@@ -777,3 +813,56 @@ def test_read_line_stops_when_an_interrupt_asks_it_to(monkeypatch) -> None:
     console = Console(file=StringIO(), force_terminal=True, width=80)
 
     assert chat_prompt.read_line(console, stop=stop) == ""
+
+
+def test_pasted_tabs_render_aligned_without_splicing_lines() -> None:
+    text = "first\n\tsecond\n    third"
+    rows, _top = chat_prompt._visible_prompt_rows(
+        PromptState(text=text, caret=0), 60
+    )
+    assert rows[0].plain == "You › ▌first"
+    assert rows[1].plain == " " * (6 + 8) + "second"
+    assert rows[2].plain == " " * 6 + "    third"
+
+
+def test_long_prompt_shows_scrollbar_and_scrolls_view_without_caret() -> None:
+    text = " ".join(f"word{index}" for index in range(120))
+    state = PromptState(text=text, caret=len(text), view_top=3)
+    rendered = _render(chat_prompt.render_prompt(state, width=80))
+    assert "█" in rendered
+    assert "│" in rendered
+    scrolled = chat_prompt._scroll_prompt(state, -30, 80)
+    assert scrolled.view_top == 0
+    assert scrolled.caret == state.caret
+    earlier = _render(chat_prompt.render_prompt(scrolled, width=80))
+    assert "word0" in earlier
+    assert "word119" not in earlier
+
+
+def test_dragging_past_the_box_scrolls_view_and_extends_selection() -> None:
+    text = " ".join(f"word{index}" for index in range(120))
+    state = PromptState(text=text, caret=len(text), view_top=6)
+    state = reduce_prompt_mouse(state, Pointer("press", 7, 12, 0), width=80)
+    assert state.anchor is not None
+    before = state.view_top
+    dragged = reduce_prompt_mouse(
+        state, Pointer("drag", 0, 10, 0), width=80
+    )
+    assert before is not None
+    assert dragged.view_top is not None
+    assert dragged.view_top < before
+    assert dragged.selection is not None
+    assert dragged.caret == dragged.selection[0]
+
+
+def test_large_paste_becomes_attached_text_file(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(prompt_attachment, "paste_directory", lambda: tmp_path)
+    big = "z" * prompt_attachment.PASTE_ATTACHMENT_CHARS
+    state = reduce_prompt_key(PromptState(), PasteEvent(big))
+    assert len(state.attachments) == 1
+    item = state.attachments[0]
+    assert state.text == item.token
+    assert (tmp_path / item.name).read_text(encoding="utf-8") == big
+    rendered = _render(chat_prompt.render_prompt(state, width=80))
+    assert item.name in rendered
+    assert "📎" in rendered

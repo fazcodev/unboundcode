@@ -35,6 +35,7 @@ ALLOWED: frozenset[str] = frozenset(
 # Why a command has to wait for the current turn to finish.
 REASONS: dict[str, str] = {
     "/clear": "it would erase the conversation the turn is using",
+    "/sandbox": "sandbox path exceptions can't change mid-turn",
     "/compaction": "context compaction has to wait for the turn to finish",
     "/effort": "reasoning effort can't change mid-turn",
     "/provider": "the provider can't change mid-turn",

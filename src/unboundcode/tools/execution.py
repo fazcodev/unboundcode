@@ -702,6 +702,7 @@ class ToolExecutor:
             "shell_stderr_bytes": limits.SHELL_STDERR,
             "shell_combined_bytes": limits.SHELL_COMBINED,
             "shell_timeout": shell_timeout,
+            "shell_timeout_limit": max(1, int(sandbox.exec_timeout_seconds)),
             "shell_log_bytes": limits.SHELL_LOG,
         }
 
@@ -715,6 +716,7 @@ class ToolExecutor:
         cwd: str | Path | None = None,
         call_id: str | None = None,
         capture: bool = False,
+        approved_denied_paths: list[str] | None = None,
     ) -> ToolResult:
         op = TOOL_TO_OP.get(tool_name)
         if not op:
@@ -831,7 +833,13 @@ class ToolExecutor:
                         )
                         return self._error(code, str(error))
 
-            result = await self.call(op, prepared, cwd=working, call_id=call_id)
+            result = await self.call(
+                op,
+                prepared,
+                cwd=working,
+                call_id=call_id,
+                approved_denied_paths=approved_denied_paths,
+            )
             if recorder is not None and captured:
                 result.metadata["checkpoint_id"] = recorder.checkpoint_id
             if recorder is not None and mutating:
@@ -972,10 +980,13 @@ class ToolExecutor:
         *,
         cwd: str | Path | None = None,
         call_id: str | None = None,
+        approved_denied_paths: list[str] | None = None,
     ) -> ToolResult:
         working = Path(cwd or self.working)
         caps = self._limits()
         policy = self._policy(working)
+        if approved_denied_paths:
+            policy = {**policy, "approved_denied_paths": list(approved_denied_paths)}
 
         try:
             output, meta = await pyops.run_python(
@@ -1006,6 +1017,7 @@ class ToolExecutor:
         call: Any,
         *,
         repairs: list[str] | None = None,
+        approved_denied_paths: list[str] | None = None,
     ) -> ToolResult:
         """Execute a normalized tool call and apply the retry policy."""
         if not isinstance(call.arguments, dict):
@@ -1072,6 +1084,7 @@ class ToolExecutor:
                 args,
                 call_id=getattr(call, "id", None),
                 capture=True,
+                approved_denied_paths=approved_denied_paths,
             )
         else:
             # Git, web, browser, memory, MCP, plugins, and subagents are not

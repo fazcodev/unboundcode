@@ -55,6 +55,24 @@ SCROLLBAR_THUMB = "█"
 # bar. It never scrolls and it never takes a row from the transcript unless
 # the terminal is too short to hold the frame.
 HINT_TEXT = " Wheel/PgUp scroll  ·  Enter send  ·  Ctrl+C cancel "
+_hint_provider: Callable[[], str] | None = None
+
+
+def set_hint_provider(provider: Callable[[], str] | None) -> None:
+    """Set the persistent status-bar badge source (H4/H6)."""
+
+    global _hint_provider
+    _hint_provider = provider
+
+
+def _hint_with_status() -> str:
+    if _hint_provider is None:
+        return HINT_TEXT
+    try:
+        suffix = str(_hint_provider() or "")
+    except Exception:  # noqa: BLE001 - a badge must not break the frame
+        suffix = ""
+    return HINT_TEXT + suffix
 # Older turns are laid out in chunks once the reader scrolls near the top.
 EXTEND_NEAR_TOP = 40
 MAX_CAPTURE_LINES = 20000
@@ -274,7 +292,15 @@ def scrollbar_cells(
 
 
 def chat_height(term_height: int, bottom_rows: int) -> int:
-    """Rows left for the chat: header and hint row are fixed too."""
+    """Rows left for the chat: header and hint row are fixed too.
+
+    The chat shrinks to fit, but never below ``MIN_CHAT_ROWS`` — and the
+    caller must still guarantee header + chat + bottom + hint fit the
+    terminal (see ``TerminalFrame.repaint``): cropping the painted rows to
+    the terminal height would cut the bottom of the prompt box off-screen
+    while ``bottom_top``/``bottom_rows`` still described the full block,
+    so clicks on the prompt mapped to the wrong rows (or nowhere).
+    """
 
     return max(MIN_CHAT_ROWS, term_height - max(0, bottom_rows) - 2)
 
@@ -1378,6 +1404,16 @@ class TerminalFrame:
             rows = chat_height(
                 real_height, self._bottom_rows + len(notice_rows)
             )
+            # The painted rows are cropped to the terminal height below, so
+            # the layout must fit: header + chat + notice + bottom + hint.
+            # On a short terminal the chat (not the prompt box) gives way —
+            # cropping the box's bottom rows off-screen while bottom_top
+            # still pointed at the full block misplaced every prompt click.
+            overflow = (
+                1 + rows + len(notice_rows) + self._bottom_rows + 1 - real_height
+            )
+            if overflow > 0:
+                rows = max(0, rows - overflow)
             # Row 0 is the header; the chat fills the rows after it.
             self._bottom_top = 1 + rows + len(notice_rows)
             total = len(self._lines)
@@ -1415,7 +1451,7 @@ class TerminalFrame:
                 row.pad_right(max(0, body_width - cell_len(row.plain)))
                 wanted.append(row)
             wanted.extend(bottom)
-            hint = Text(HINT_TEXT, style="dim")
+            hint = Text(_hint_with_status(), style="dim")
             hint.truncate(real_width, overflow="crop")
             hint.pad_right(max(0, real_width - cell_len(hint.plain)))
             wanted.append(hint)
@@ -1751,6 +1787,7 @@ __all__ = [
     "scroll_target",
     "scrollbar_cells",
     "set_frame",
+    "set_hint_provider",
     "strip_ansi",
     "suspended_frame",
     "with_bottom_button",

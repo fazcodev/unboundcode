@@ -389,6 +389,13 @@ function ApprovalCard({
             </pre>
           )}
 
+          {approval.display?.detail &&
+            approval.display.detail !== command && (
+              <pre className="mt-2 overflow-x-auto whitespace-pre-wrap break-words rounded-md border border-amber-500/10 bg-black/20 px-2.5 py-1.5 font-mono text-[11px] text-amber-100/70">
+                {approval.display.detail}
+              </pre>
+            )}
+
           <div className="mt-3 flex items-center gap-2">
             <Button
               size="sm"
@@ -422,10 +429,13 @@ function SafeMarkdownImage({ src, ...props }: ImgHTMLAttributes<HTMLImageElement
   const value = typeof src === "string" ? src : "";
   const origin =
     typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1";
+  const safeRelative =
+    value.startsWith("/") && !value.startsWith("//") && !value.startsWith("/\\");
   const allowed =
     !value ||
-    value.startsWith("/") ||
+    safeRelative ||
     value.startsWith("data:") ||
+    value === origin ||
     value.startsWith(`${origin}/`);
   if (!allowed) return null;
   return <img {...props} src={value} />;
@@ -569,6 +579,8 @@ export default function ChatPage() {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       setFolderTrusted(Boolean(data.trusted));
+      // C4: keep-alive pages (Skills) refetch project sources after a toggle.
+      window.dispatchEvent(new Event("unboundcode:trust-changed"));
     } catch {
       setNotice("Could not change folder trust.");
     } finally {

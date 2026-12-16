@@ -110,6 +110,28 @@ def _candidate_cache_paths() -> list[Path]:
     ]
 
 
+def _credential_paths() -> list[Path]:
+    """Credential stores hidden even when the workspace is the home folder."""
+
+    home = Path.home()
+    return _existing(
+        [
+            home / ".ssh",
+            home / ".gnupg",
+            home / ".aws",
+            home / ".azure",
+            home / ".config" / "gcloud",
+            home / ".config" / "gh",
+            home / ".docker",
+            home / ".kube",
+            home / ".unboundcode",
+            home / ".npmrc",
+            home / ".pypirc",
+            home / ".netrc",
+        ]
+    )
+
+
 def _existing(paths: list[Path]) -> list[Path]:
     result: list[Path] = []
     for path in paths:
@@ -216,20 +238,25 @@ def _linux_command(command: str, project: Path) -> tuple[str | None, str | None]
                 rel = path.relative_to(home)
             except ValueError:
                 continue
+            if not path.is_dir():
+                rel = rel.parent
             current = home
             for part in rel.parts:
                 current = current / part
                 parents.add(current)
         for path in sorted(parents, key=lambda item: len(item.parts)):
             argv.extend(["--dir", str(path)])
-    if not hide_home:
-        for path in [project, *_writable_paths(project)]:
-            argv.extend(["--bind", str(path), str(path)])
-    else:
-        for path in [project, *_writable_paths(project)]:
-            argv.extend(["--bind", str(path), str(path)])
+    for path in [project, *_writable_paths(project)]:
+        argv.extend(["--bind", str(path), str(path)])
     for path in _read_only_paths(project):
         argv.extend(["--ro-bind", str(path), str(path)])
+    # C1/N11: hide credential stores after all binds, including when the
+    # workspace itself is the home directory.
+    for path in _credential_paths():
+        if path.is_dir():
+            argv.extend(["--tmpfs", str(path)])
+        else:
+            argv.extend(["--ro-bind", "/dev/null", str(path)])
     argv.extend(["/bin/sh", "-c", command])
     return shlex.join(argv), None
 
@@ -273,6 +300,13 @@ def _macos_command(command: str, project: Path) -> tuple[str | None, str | None]
                 seen.append(item)
         return " ".join(f'(subpath "{_quote(item)}")' for item in seen)
 
+    deny_rules = []
+    for path in _credential_paths():
+        quoted = _quote(str(path))
+        if path.is_dir():
+            deny_rules.append(f'(deny file-read* file-write* (subpath "{quoted}"))')
+        else:
+            deny_rules.append(f'(deny file-read* file-write* (literal "{quoted}"))')
     profile = (
         "(version 1)"
         "(deny default)"
@@ -285,6 +319,7 @@ def _macos_command(command: str, project: Path) -> tuple[str | None, str | None]
         "(allow file-read-metadata)"
         f"(allow file-read* {_subpaths(read_paths)})"
         f"(allow file-write* {_subpaths(write_paths)})"
+        + "".join(deny_rules)
     )
     argv = [binary, "-p", profile, "/bin/sh", "-c", command]
     return shlex.join(argv), None

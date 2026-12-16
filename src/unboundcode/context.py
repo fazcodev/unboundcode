@@ -19,6 +19,11 @@ class ContextLoader:
         self.global_path = Path.home() / ".unboundcode" / "UNBOUNDCODE.md"
         self._context: dict[str, Any] = {}
 
+    def clear_cache(self) -> None:
+        """Drop loaded project context after a trust toggle (C4)."""
+
+        self._context = {}
+
     def _parse_unboundcode_md(self, content: str) -> dict[str, Any]:
         """Parse UNBOUNDCODE.md content into structured data.
 
@@ -102,17 +107,27 @@ class ContextLoader:
             content = self.global_path.read_text()
             contexts.append(self._parse_unboundcode_md(content))
 
-        # Project root context
-        project_unboundcode = self.project_path / "UNBOUNDCODE.md"
-        if project_unboundcode.exists():
-            content = project_unboundcode.read_text()
-            contexts.append(self._parse_unboundcode_md(content))
+        # C4: project docs load only after the folder is trusted. The global
+        # UNBOUNDCODE.md above always loads.
+        try:
+            from unboundcode.folder_trust import is_folder_trusted
 
-        # Project .unboundcode directory context
-        project_dir_unboundcode = self.project_path / ".unboundcode" / "UNBOUNDCODE.md"
-        if project_dir_unboundcode.exists():
-            content = project_dir_unboundcode.read_text()
-            contexts.append(self._parse_unboundcode_md(content))
+            project_trusted = is_folder_trusted(self.project_path)
+        except Exception:  # noqa: BLE001 - fail closed
+            project_trusted = False
+
+        if project_trusted:
+            # Project root context
+            project_unboundcode = self.project_path / "UNBOUNDCODE.md"
+            if project_unboundcode.exists():
+                content = project_unboundcode.read_text()
+                contexts.append(self._parse_unboundcode_md(content))
+
+            # Project .unboundcode directory context
+            project_dir_unboundcode = self.project_path / ".unboundcode" / "UNBOUNDCODE.md"
+            if project_dir_unboundcode.exists():
+                content = project_dir_unboundcode.read_text()
+                contexts.append(self._parse_unboundcode_md(content))
 
         # Merge contexts
         merged: dict[str, Any] = {

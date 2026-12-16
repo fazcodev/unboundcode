@@ -90,6 +90,11 @@ class BootstrapLoader:
         self.max_chars = max_chars
         self._cache: dict[str, str] = {}
 
+    def clear_cache(self) -> None:
+        """Drop cached files after a trust toggle (C4)."""
+
+        self._cache = {}
+
     def _search_paths(self, filename: str) -> list[Path]:
         """Get the search paths for a bootstrap file (C4 folder trust)."""
         if filename in ("SOUL.md", "USER.md", "IDENTITY.md", "MEMORY.md"):

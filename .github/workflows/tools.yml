@@ -30,6 +30,12 @@ jobs:
         # The repository has pre-existing style debt; keep CI focused on
         # syntax errors and undefined names while the baseline is cleaned up.
         run: python -m ruff check src tests scripts --select E9,F63,F7,F82
+      - name: Type check
+        # mypy runs in strict mode (pyproject) but stays non-blocking while
+        # the pre-existing type debt is paid down; failures still surface in
+        # the job log. Drop `continue-on-error` once the baseline is clean.
+        continue-on-error: true
+        run: python -m mypy src
       - name: Tests
         run: python -m pytest tests -q
 

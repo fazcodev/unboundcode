@@ -170,6 +170,7 @@ class AgentLoop(AgentEvents):
             self.capability_set,
             self.policy_engine,
             settings=self.settings,
+            project_path=str(runtime.project_path),
         )
         self.audit_log = AuditLog() if self.settings.security.enable_audit else None
         self.permission_gate.audit_log = self.audit_log
@@ -187,6 +188,8 @@ class AgentLoop(AgentEvents):
         # Context loading
         self.project_path = runtime.project_path
         self.context_loader = ContextLoader(self.project_path)
+        self._trusted_state = self._trusted_now()
+        self._lsp_trust_asked = False
 
         # Session persistence and v3 memory. The JSONL session is the
         # conversation log; the shared runtime is the only memory writer.
@@ -448,7 +451,14 @@ class AgentLoop(AgentEvents):
             await self.hooks_engine.execute_hooks("pre_tool", call.name, call.arguments)
 
             # Execute the tool through the shared executor
-            result = await self.tool_executor.execute(tool, call, repairs=repairs)
+            result = await self.tool_executor.execute(
+                tool,
+                call,
+                repairs=repairs,
+                approved_denied_paths=getattr(outcome, "approved_denied_paths", None),
+            )
+            if result.success:
+                self._maybe_prompt_lsp_trust(result)
 
             # Post-tool hooks
             await self.hooks_engine.execute_hooks("post_tool", call.name, call.arguments, result)
@@ -629,6 +639,64 @@ class AgentLoop(AgentEvents):
         )
         return True
 
+    def _trusted_now(self) -> bool:
+        try:
+            from unboundcode.folder_trust import is_folder_trusted
+
+            return is_folder_trusted(self.project_path)
+        except Exception:  # noqa: BLE001 - fail closed
+            return False
+
+    def _build_system_content(self) -> str:
+        return self.system_prompt.format(
+            cwd=self._prompt_cwd(),
+            context_additions=self.context_loader.get_system_prompt_addition(),
+        )
+
+    def refresh_system_prompt(self) -> None:
+        """Reload project docs and hooks after a trust toggle (C4)."""
+
+        self._trusted_state = self._trusted_now()
+        self.context_loader.clear_cache()
+        if self.messages and self.messages[0].role == "system":
+            self.messages[0].content = self._build_system_content()
+
+    def _sync_trust_state(self) -> None:
+        trusted = self._trusted_now()
+        if trusted != getattr(self, "_trusted_state", trusted):
+            self._trusted_state = trusted
+            self.context_loader.clear_cache()
+            if self.messages and self.messages[0].role == "system":
+                self.messages[0].content = self._build_system_content()
+
+    def _maybe_prompt_lsp_trust(self, result: Any) -> None:
+        """N3: offer one prompt when the agent first needs diagnostics."""
+
+        if not getattr(self, "interactive", False) or getattr(self, "_lsp_trust_asked", False):
+            return
+        touched = [str(path) for path in (getattr(result, "metadata", {}) or {}).get("touched_paths", [])]
+        if not touched:
+            return
+        try:
+            from unboundcode.lsp.manager import language_for
+
+            if not any(language_for(path) for path in touched):
+                return
+            if self._trusted_now():
+                return
+            self._lsp_trust_asked = True
+            from rich.prompt import Confirm
+
+            if Confirm.ask(
+                "Trust this folder to enable diagnostics?", default=False
+            ):
+                from unboundcode.folder_trust import set_folder_trust
+
+                set_folder_trust(self.project_path, True)
+                self.refresh_system_prompt()
+        except Exception:  # noqa: BLE001 - diagnostics never block a tool
+            pass
+
     async def _run_turn(
         self, user_input: str, *, steering: bool = False
     ) -> str:
@@ -651,14 +719,9 @@ class AgentLoop(AgentEvents):
 
         # Initialize with system prompt if this is the first message or a
         # resumed session restored only the conversation turns.
+        self._sync_trust_state()
         if not self.messages or self.messages[0].role != "system":
-            # Load project context
-            context_additions = self.context_loader.get_system_prompt_addition()
-
-            system_content = self.system_prompt.format(
-                cwd=self._prompt_cwd(),
-                context_additions=context_additions,
-            )
+            system_content = self._build_system_content()
 
             system_msg = Message(role="system", content=system_content)
             self.messages.insert(0, system_msg)
@@ -764,7 +827,7 @@ class AgentLoop(AgentEvents):
                     self.console.print("[yellow]Retrying without tools...[/yellow]")
                     try:
                         response = await self.provider.chat(
-                            messages=self.messages,
+                            messages=self._model_messages(),
                             tools=None,
                         )
                     except Exception:

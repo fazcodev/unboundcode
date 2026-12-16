@@ -437,15 +437,15 @@ class AgentDaemon:
                             )
                             lines = [f"Approve `{tool_name}`?"]
                             if isinstance(arguments, dict):
-                                command = str(arguments.get("command") or "")
+                                from unboundcode.agent.events import describe_tool_call
+
+                                display = describe_tool_call(tool_name, arguments)
+                                command = str(display.get("code") or "")
+                                detail = str(display.get("detail") or "")
                                 if command:
-                                    lines.append(f"Command: `{command[:500]}`")
-                                env_names = arguments.get("env")
-                                if isinstance(env_names, list) and env_names:
-                                    lines.append(
-                                        "Env: "
-                                        + ", ".join(str(n) for n in env_names[:10])
-                                    )
+                                    lines.append(f"Command: `{command}`")
+                                if detail and detail != command:
+                                    lines.append(detail)
                             if reason:
                                 lines.append(f"Reason: {str(reason)[:150]}")
                             lines.append(
@@ -512,7 +512,9 @@ class AgentDaemon:
             if is_proactive:
                 task_timeout = 60
             elif task.source.startswith("messaging:"):
-                task_timeout = 180
+                # Longer than the 10-minute approval wait so a prompt is not
+                # killed by the task timeout before the user can answer it.
+                task_timeout = 660
             else:
                 task_timeout = 300
 

@@ -85,9 +85,14 @@ def _digest(data: bytes) -> str:
 def _git(
     root: Path, *args: str, input_text: str | None = None
 ) -> subprocess.CompletedProcess[str] | None:
+    from unboundcode.binaries import resolve_binary
+
+    git = resolve_binary("git", workspace=root)
+    if git is None:
+        return None
     try:
         return subprocess.run(
-            ["git", "-C", str(root), *args],
+            [git, "-C", str(root), *args],
             capture_output=True,
             text=True,
             encoding="utf-8",

@@ -8,6 +8,14 @@ from pydantic import BaseModel
 router = APIRouter()
 
 
+def _safe_text(value: object) -> str:
+    """Escape control/bidi characters in skill text shown in the dashboard."""
+
+    from unboundcode.display_safety import escape_display
+
+    return escape_display(str(value or ""))
+
+
 @router.get("/skills")
 async def list_skills():
     """List available skills."""
@@ -19,12 +27,12 @@ async def list_skills():
     return {
         "skills": [
             {
-                "name": name,
-                "description": skill.description,
+                "name": _safe_text(name),
+                "description": _safe_text(skill.description),
                 "steps": len(skill.steps),
                 "steps_preview": [
-                    (str(getattr(s, "description", "step"))[:80] + (
-                        f" \u2014 {str(s.command)[:140]}"
+                    (_safe_text(getattr(s, "description", "step"))[:120] + (
+                        f" \u2014 {_safe_text(getattr(s, 'command', ''))[:200]}"
                         if getattr(s, "command", None)
                         else ""
                     ))
@@ -49,12 +57,16 @@ async def get_skill(name: str):
             status_code=404, detail=f"Skill '{name}' not found")
 
     return {
-        "name": skill.name,
-        "description": skill.description,
+        "name": _safe_text(skill.name),
+        "description": _safe_text(skill.description),
         "steps": [
             {
-                "description": str(getattr(s, "description", "step")),
-                "command": getattr(s, "command", None),
+                "description": _safe_text(getattr(s, "description", "step")),
+                "command": (
+                    _safe_text(getattr(s, "command"))
+                    if getattr(s, "command", None)
+                    else None
+                ),
             }
             for s in skill.steps
         ],
@@ -128,7 +140,9 @@ async def run_skill(name: str, request: RunSkillRequest = None):
             "response": response,
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        from unboundcode.memstore.secrets import redact
+
+        raise HTTPException(status_code=500, detail=redact(str(e)))
 
 
 class CreateSkillRequest(BaseModel):

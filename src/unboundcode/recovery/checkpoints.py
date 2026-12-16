@@ -324,9 +324,14 @@ def _new_checkpoint_id() -> str:
 
 
 def _current_head(worktree: Path) -> str | None:
+    from unboundcode.binaries import resolve_binary
+
+    git = resolve_binary("git", workspace=worktree)
+    if git is None:
+        return None
     try:
         completed = subprocess.run(
-            ["git", "-C", str(worktree), "rev-parse", "HEAD"],
+            [git, "-C", str(worktree), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -342,9 +347,14 @@ def _current_head(worktree: Path) -> str | None:
 
 
 def _current_branch(worktree: Path) -> str | None:
+    from unboundcode.binaries import resolve_binary
+
+    git = resolve_binary("git", workspace=worktree)
+    if git is None:
+        return None
     try:
         completed = subprocess.run(
-            ["git", "-C", str(worktree), "symbolic-ref", "--short", "HEAD"],
+            [git, "-C", str(worktree), "symbolic-ref", "--short", "HEAD"],
             capture_output=True,
             text=True,
             encoding="utf-8",

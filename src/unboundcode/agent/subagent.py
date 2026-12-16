@@ -292,6 +292,7 @@ class SubagentTool(Tool):
                     base_path=getattr(self, "_project_path", None),
                 ),
                 settings=settings,
+                project_path=getattr(self, "_project_path", None),
             )
             child_gate.audit_log = getattr(self._parent_gate, "audit_log", None)
 

@@ -175,8 +175,10 @@ def render_part(
         return None
     lines = [f'<unboundcode_memory turn="{turn}">', HEADER_NOTE]
     if brief:
-        lines.append(_one_line(brief, 600))
-    correction_lines = [_one_line(item, 240) for item in corrections if item]
+        lines.append(_escape_fact(_one_line(brief, 600)))
+    correction_lines = [
+        _escape_fact(_one_line(item, 240)) for item in corrections if item
+    ]
     lines.extend(correction_lines)
     if stale_count:
         lines.append(

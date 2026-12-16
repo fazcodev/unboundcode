@@ -44,7 +44,10 @@ from unboundcode.cli_auto_approve import (
     handle_auto_approve_command,
     restore_auto_approve,
 )
-from unboundcode.cli_permissions import handle_permissions_command
+from unboundcode.cli_permissions import (
+    handle_permissions_command,
+    handle_sandbox_command,
+)
 from unboundcode.cli_busy_commands import run_busy_command
 from unboundcode.cli_checkpoint import checkpoint_app
 from unboundcode.cli_help import (
@@ -204,6 +207,25 @@ def main(
     from unboundcode.binaries import disable_current_directory_lookup
 
     disable_current_directory_lookup()
+    # M2: the config dir holds credentials and sessions; restrict it once
+    # at startup so every store created under it inherits owner-only access.
+    try:
+        from pathlib import Path as _Path
+
+        from unboundcode.auth.file_security import restrict_dir_to_owner
+
+        _config_dir = _Path.home() / ".unboundcode"
+        _config_dir.mkdir(parents=True, exist_ok=True)
+        restrict_dir_to_owner(_config_dir)
+    except Exception:  # noqa: BLE001 - never block startup on this
+        pass
+    # L4: purge trash entries older than 30 days at startup, not only on delete.
+    try:
+        from unboundcode.tools.pyops import purge_old_trash
+
+        purge_old_trash()
+    except Exception:  # noqa: BLE001 - cleanup must not block startup
+        pass
     if trust:
         import os
 
@@ -1872,6 +1894,20 @@ def _run_chat(
 
         set_command_state_provider(_command_badge)
 
+        from unboundcode.agent.terminal_frame import set_hint_provider
+        from unboundcode.redaction import reveal_remaining
+
+        def _status_badges() -> str:
+            badges: list[str] = []
+            if auto_approve_enabled(agent):
+                badges.append("Auto-approve ON")
+            remaining = reveal_remaining()
+            if remaining > 0:
+                badges.append(f"secrets visible {remaining}s")
+            return ("  ·  " + "  ·  ".join(badges) + " ") if badges else ""
+
+        set_hint_provider(_status_badges)
+
         # The always-on full-screen frame takes the terminal at the first
         # prompt and keeps it until exit. The idle prompt paints through it
         # (see chat_prompt.read_line); the busy dock swaps in as its bottom
@@ -1972,6 +2008,13 @@ def _run_chat(
             if handle_permissions_command(user_input, output=console):
                 continue
 
+            if handle_sandbox_command(
+                user_input,
+                output=console,
+                project_path=getattr(agent, "project_path", None),
+            ):
+                continue
+
             if user_input.lower() == "/reveal-secrets" or user_input.lower().startswith(
                 "/reveal-secrets "
             ):
@@ -1997,6 +2040,9 @@ def _run_chat(
                     want = parts[1].lower() in ("on", "true", "1", "yes")
                 new_state = (not is_folder_trusted(Path.cwd())) if want is None else want
                 set_folder_trust(Path.cwd(), new_state)
+                refresh = getattr(agent, "refresh_system_prompt", None)
+                if callable(refresh):
+                    refresh()
                 console.print(
                     f"[green]Folder trusted[/green]" if new_state else "[yellow]Folder untrusted[/yellow]"
                 )

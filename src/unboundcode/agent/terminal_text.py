@@ -1,21 +1,14 @@
 """Map between text indices and terminal cells for the prompt line.
 
-The measurement uses Rich itself, so the caret the user sees and the cell a
-mouse click lands on are computed with the same wrapping rules. ``prefix`` is
-the visible prompt prefix (for example ``"You › "``); it is rendered before the
-text and shifts every cell to the right.
-
-Performance: a long paste used to cost a full Rich render per measurement —
-dozens per scroll keypress (``index_at_cell`` binary-searched with a render
-per probe), which made scrolling a large prompt feel hung. The layout is now
-computed once per (text, width) with a single ``Text.wrap`` pass and cached;
-caret cells and click indices are derived from the wrapped lines' offsets in
-O(rows + line) instead of O(renders × text).
+The layout is computed from raw characters so tabs, wide characters and
+newlines keep exact source offsets. Rows stay contiguous slices of the draft:
+styling, click-to-caret and row scrolling all share the same cached layout.
 """
 
 from __future__ import annotations
 
 import io
+from dataclasses import dataclass
 from functools import lru_cache
 
 from rich.cells import cell_len
@@ -23,6 +16,19 @@ from rich.console import Console
 from rich.text import Text
 
 CARET = "▌"
+TAB_SIZE = 8
+SCROLLBAR_TRACK = "│"
+SCROLLBAR_THUMB = "█"
+
+
+@dataclass(frozen=True, slots=True)
+class LayoutRow:
+    """One wrapped display row and the raw span it shows."""
+
+    plain: str
+    start: int
+    end: int
+    col: int
 
 
 def _console(width: int) -> Console:
@@ -35,125 +41,156 @@ def _console(width: int) -> Console:
     )
 
 
-def _caret_line(text: str, index: int, prefix: str) -> Text:
-    """The prompt line with the caret glyph at ``index``."""
-
-    index = max(0, min(len(text), index))
-    line = Text(prefix)
-    line.append(text[:index])
-    line.append(CARET)
-    line.append(text[index:])
-    return line
+def _char_width(char: str, column: int) -> int:
+    if char == "\t":
+        return TAB_SIZE - (column % TAB_SIZE)
+    return cell_len(char) or 1
 
 
-@lru_cache(maxsize=8)
-def _layout(text: str, prefix: str, width: int) -> tuple[tuple[str, ...], tuple[int, ...]]:
-    """Wrapped rows of ``prefix + text`` and each row's start offset.
-
-    One ``Text.wrap`` pass (Rich's own word wrap, so rows match the render
-    exactly). Rows are plain strings; offsets index into ``prefix + text``
-    by character. Tabs expand to 8 inside wrap, exactly as the render does.
-    """
-
+@lru_cache(maxsize=16)
+def _layout_model(text: str, width: int) -> tuple[LayoutRow, ...]:
     width = max(1, width)
-    combined = prefix + text
-    lines = Text(combined).wrap(_console(width), width)
-    rows = tuple(line.plain for line in lines) or ("",)
-    offsets: list[int] = []
-    position = 0
-    for row in rows:
-        offsets.append(position)
-        position += len(row)
-    return rows, tuple(offsets)
+    rows: list[LayoutRow] = []
+    line_start = 0
+    length = len(text)
+    while True:
+        newline = text.find("\n", line_start)
+        if newline == -1:
+            line_end = length
+            next_start: int | None = None
+        else:
+            line_end = newline
+            next_start = newline + 1
+        line = text[line_start:line_end]
+        tokens: list[tuple[int, str, int, int, bool]] = []
+        column = 0
+        for offset, char in enumerate(line):
+            raw = line_start + offset
+            if char == "\t":
+                span = TAB_SIZE - (column % TAB_SIZE)
+                display = " " * span
+            else:
+                span = cell_len(char) or 1
+                display = char
+            tokens.append(
+                (raw, display, span, column, char.isspace() and char != "\r")
+            )
+            column += span
+        if not tokens:
+            rows.append(LayoutRow("", line_start, line_start, 0))
+        else:
+            index = 0
+            count = len(tokens)
+            while index < count:
+                used = 0
+                end = index
+                while end < count:
+                    span = tokens[end][2]
+                    if end > index and used + span > width:
+                        break
+                    used += span
+                    end += 1
+                if end < count:
+                    first_text = next(
+                        (
+                            pos
+                            for pos in range(index, end)
+                            if not tokens[pos][4]
+                        ),
+                        None,
+                    )
+                    if first_text is not None:
+                        for pos in range(end - 1, first_text, -1):
+                            if tokens[pos][4]:
+                                end = pos + 1
+                                break
+                plain = "".join(token[1] for token in tokens[index:end])
+                rows.append(
+                    LayoutRow(
+                        plain,
+                        tokens[index][0],
+                        tokens[end - 1][0] + 1,
+                        tokens[index][3],
+                    )
+                )
+                index = end
+        if next_start is None:
+            break
+        line_start = next_start
+    if not rows:
+        rows.append(LayoutRow("", 0, 0, 0))
+    return tuple(rows)
 
 
-def _rows_and_offsets(
-    text: str, prefix: str, width: int
-) -> tuple[tuple[str, ...], tuple[int, ...]]:
-    return _layout(text, prefix, width)
+def layout_text(text: str, width: int) -> tuple[LayoutRow, ...]:
+    """Cached display rows for ``text`` (tabs expanded, newlines split)."""
+
+    return _layout_model(text, max(1, width))
 
 
 def layout_rows(
     text: str, prefix: str, width: int
 ) -> tuple[tuple[str, ...], tuple[int, ...]]:
-    """Wrapped rows and start offsets for ``prefix + text`` (cached)."""
+    """Wrapped display rows and raw start offsets for ``prefix + text``."""
 
-    return _rows_and_offsets(text, prefix, width)
-
-
-def split_rows(line: Text, *, width: int) -> list[Text]:
-    """Split a prompt line into the rows the console paints.
-
-    Rich does the wrapping, so the rows match :func:`caret_cell` and
-    :func:`index_at_cell` exactly.
-    """
-
-    width = max(1, width)
-    console = _console(width)
-    rendered = console.render_lines(
-        line, console.options.update(width=width), pad=False
+    combined = prefix + text
+    rows = layout_text(combined, width)
+    return (
+        tuple(row.plain for row in rows),
+        tuple(row.start for row in rows),
     )
-    rows: list[Text] = []
-    for segments in rendered:
-        row = Text()
-        for segment in segments:
-            row.append(segment.text, style=segment.style or "")
-        rows.append(row)
-    return rows or [Text()]
 
 
-def window_top(row: int, total: int, limit: int) -> int:
-    """First visible row that keeps ``row`` inside a ``limit``-row window."""
+def locate_row(
+    rows: tuple[LayoutRow, ...], index: int
+) -> tuple[int, LayoutRow]:
+    """The row a caret at raw ``index`` belongs to."""
 
-    if limit <= 0:
-        return 0
-    start = max(0, row - limit + 1)
-    return max(0, min(start, max(0, total - limit)))
-
-
-def _cell_of_offset(offset: int, rows: tuple[str, ...], offsets: tuple[int, ...]) -> tuple[int, int]:
-    """(row, column) of character offset ``offset`` in the wrapped layout."""
-
-    for index, start in enumerate(offsets):
-        end = start + len(rows[index])
-        if offset < end or index == len(rows) - 1:
-            return index, cell_len(rows[index][: max(0, offset - start)])
-    return 0, 0
+    chosen_index = 0
+    chosen = rows[0]
+    for offset, row in enumerate(rows):
+        if row.start <= index <= row.end:
+            chosen_index = offset
+            chosen = row
+    return chosen_index, chosen
 
 
-def caret_cell(text: str, index: int, *, prefix: str, width: int) -> tuple[int, int]:
+def display_column(text: str, row: LayoutRow, index: int) -> int:
+    """Display cells from ``row.start`` to ``index`` inside ``row``."""
+
+    index = max(row.start, min(row.end, index))
+    column = row.col
+    result = 0
+    for char in text[row.start:index]:
+        span = _char_width(char, column)
+        column += span
+        result += span
+    return result
+
+
+def caret_cell(
+    text: str, index: int, *, prefix: str, width: int
+) -> tuple[int, int]:
     """Visual ``(row, column)`` of the caret at ``index``."""
 
     index = max(0, min(len(text), index))
-    rows, offsets = _rows_and_offsets(text, prefix, width)
-    # The caret glyph sits at text offset `index`, i.e. combined offset
-    # len(prefix) + index. A caret at a row boundary belongs to the row it
-    # starts (Rich paints the glyph there), except at the very end.
-    return _cell_of_offset(len(prefix) + index, rows, offsets)
+    combined = prefix + text
+    rows = layout_text(combined, width)
+    wanted = len(prefix) + index
+    row_index, row = locate_row(rows, wanted)
+    return row_index, display_column(combined, row, wanted)
 
 
-def caret_row_count(text: str, index: int, *, prefix: str, width: int) -> tuple[int, int]:
-    """Painted row the caret sits on, and how many rows the text wraps onto."""
-
-    rows, _offsets = _rows_and_offsets(text, prefix, width)
-    row, _column = caret_cell(text, index, prefix=prefix, width=width)
-    return row, len(rows)
-
-
-def move_caret_row(
-    text: str, index: int, delta: int, *, prefix: str, width: int
-) -> int:
-    """Index one painted row up or down, keeping the caret's column."""
+def caret_row_count(
+    text: str, index: int, *, prefix: str, width: int
+) -> tuple[int, int]:
+    """Painted row the caret sits on, and how many rows the text wraps to."""
 
     index = max(0, min(len(text), index))
-    if delta == 0:
-        return index
-    rows, offsets = _rows_and_offsets(text, prefix, width)
-    row, column = _cell_of_offset(len(prefix) + index, rows, offsets)
-    target = row + delta
-    if target < 0 or target >= len(rows):
-        return index
-    return index_at_cell(text, target, column, prefix=prefix, width=width)
+    combined = prefix + text
+    rows = layout_text(combined, width)
+    row_index, _row = locate_row(rows, len(prefix) + index)
+    return row_index, len(rows)
 
 
 def index_at_cell(
@@ -164,38 +201,47 @@ def index_at_cell(
     prefix: str,
     width: int,
 ) -> int:
-    """Index nearest to a clicked cell inside the prompt block."""
+    """Raw text index nearest to a clicked cell inside the prompt layout."""
 
-    if not text:
-        return 0
-    rows, offsets = _rows_and_offsets(text, prefix, width)
+    combined = prefix + text
+    rows = layout_text(combined, width)
     row = max(0, min(row, len(rows) - 1))
-    line = rows[row]
-    start = offsets[row]
-    # Walk the row's characters once: find the index whose caret cell is at
-    # or just past the click column, preferring the nearer neighbour (the
-    # same tie-break the old binary search used).
-    best_offset = start
-    best_distance: tuple[int, int] | None = None
+    source = rows[row]
+    best_raw = source.start
+    best_distance = abs(column)
     cells = 0
-    for position, char in enumerate(line):
-        char_width = cell_len(char) or 1
-        distance = (0, abs(cells - column))
-        if best_distance is None or distance < best_distance:
+    raw = source.start
+    for char in combined[source.start : source.end]:
+        distance = abs(cells - column)
+        if distance < best_distance:
             best_distance = distance
-            best_offset = start + position
-        cells += char_width
-        if cells > column:
-            # The next index's caret is at `cells`; it wins only if nearer.
-            if abs(cells - column) < (best_distance[1] if best_distance else 0):
-                best_offset = start + position + 1
-            break
-    else:
-        # Clicked past the row's end: the row's last index (or the text end).
-        if column >= cells:
-            best_offset = start + len(line)
-    # Convert combined offset -> text index (prefix occupies the head).
-    return max(0, min(len(text), best_offset - len(prefix)))
+            best_raw = raw
+        span = _char_width(char, source.col + cells)
+        cells += span
+        raw += 1
+    distance = abs(cells - column)
+    if distance < best_distance:
+        best_raw = raw
+    return max(0, min(len(text), best_raw - len(prefix)))
+
+
+def move_caret_row(
+    text: str, index: int, delta: int, *, prefix: str, width: int
+) -> int:
+    """Index one painted row up or down, keeping the caret's column."""
+
+    index = max(0, min(len(text), index))
+    if delta == 0:
+        return index
+    combined = prefix + text
+    rows = layout_text(combined, width)
+    wanted = len(prefix) + index
+    row_index, source = locate_row(rows, wanted)
+    column = display_column(combined, source, wanted)
+    target = row_index + delta
+    if target < 0 or target >= len(rows):
+        return index
+    return index_at_cell(text, target, column, prefix=prefix, width=width)
 
 
 def clamp_index(text: str, column: int, *, prefix_cells: int) -> int:
@@ -225,15 +271,96 @@ def block_row(
     return rows[0]
 
 
+def window_top(row: int, total: int, limit: int) -> int:
+    """First visible row that keeps ``row`` inside a ``limit``-row window."""
+
+    if limit <= 0:
+        return 0
+    start = max(0, row - limit + 1)
+    return max(0, min(start, max(0, total - limit)))
+
+
+def sticky_top(previous: int, row: int, total: int, limit: int) -> int:
+    """Window top that moves only when ``row`` leaves the previous window."""
+
+    if limit <= 0:
+        return 0
+    top = max(0, min(previous, max(0, total - limit)))
+    if row < top:
+        top = row
+    elif row >= top + limit:
+        top = row - limit + 1
+    return max(0, min(top, max(0, total - limit)))
+
+
+def scrollbar_marks(top: int, total: int, view: int) -> list[str]:
+    """Track/thumb cells for a window of ``view`` rows over ``total`` rows."""
+
+    if view <= 0:
+        return []
+    if total <= view:
+        return [""] * view
+    max_top = max(0, total - view)
+    top = max(0, min(top, max_top))
+    thumb = max(1, min(view, round(view * view / total)))
+    travel = max(0, view - thumb)
+    start = round(top / max_top * travel) if max_top else 0
+    return [
+        SCROLLBAR_THUMB if start <= offset < start + thumb else SCROLLBAR_TRACK
+        for offset in range(view)
+    ]
+
+
+def scrollbar_top_for_row(offset: int, total: int, view: int) -> int:
+    """Scroll top for a click at ``offset`` in the scrollbar column."""
+
+    if view <= 0 or total <= view:
+        return 0
+    offset = max(0, min(view - 1, offset))
+    fraction = offset / max(1, view - 1)
+    return round(fraction * max(0, total - view))
+
+
+def box_row(
+    row: Text, content_width: int, bar: str = ""
+) -> Text:
+    """Fit one box row to the exact inner width and paint its bar cell."""
+
+    area = max(0, content_width - 2)
+    fitted = row.copy()
+    fitted.truncate(area, overflow="crop")
+    missing = max(0, area - cell_len(fitted.plain))
+    if missing:
+        fitted.append(" " * missing)
+    fitted.append(" ")
+    if bar == SCROLLBAR_THUMB:
+        fitted.append(SCROLLBAR_THUMB, style="bold cyan")
+    elif bar == SCROLLBAR_TRACK:
+        fitted.append(SCROLLBAR_TRACK, style="dim")
+    else:
+        fitted.append(" ")
+    return fitted
+
+
 __all__ = [
     "CARET",
+    "LayoutRow",
+    "SCROLLBAR_THUMB",
+    "SCROLLBAR_TRACK",
+    "TAB_SIZE",
     "block_row",
+    "box_row",
     "caret_cell",
     "caret_row_count",
     "clamp_index",
+    "display_column",
     "index_at_cell",
     "layout_rows",
+    "layout_text",
+    "locate_row",
     "move_caret_row",
-    "split_rows",
+    "scrollbar_marks",
+    "scrollbar_top_for_row",
+    "sticky_top",
     "window_top",
 ]

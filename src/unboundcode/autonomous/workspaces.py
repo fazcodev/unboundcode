@@ -57,9 +57,16 @@ def _git(
     *args: str,
     timeout: float = 120.0,
 ) -> subprocess.CompletedProcess[str]:
+    from unboundcode.binaries import resolve_binary
+
+    git = resolve_binary("git", workspace=cwd)
+    if git is None:
+        return subprocess.CompletedProcess(
+            ["git", *args], 1, "", "git was not found in PATH (or points inside the workspace)"
+        )
     try:
         return subprocess.run(
-            ["git", "-C", str(cwd), *args],
+            [git, "-C", str(cwd), *args],
             capture_output=True,
             text=True,
             encoding="utf-8",

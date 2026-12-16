@@ -119,21 +119,19 @@ class SandboxPolicy:
         "su *",
     ])
 
-    # Resource limits
+    # Resource limits. M7: only limits enforced somewhere live here.
+    # exec_timeout_seconds and max_tool_calls_per_turn are applied by the
+    # executor; cost is owned by the usage budget and iterations by the
+    # loop, so no policy fields promise them.
     max_file_size_bytes: int = 10 * 1024 * 1024  # 10MB
     max_files_created: int = 100
     max_output_size_bytes: int = 1024 * 1024  # 1MB
     exec_timeout_seconds: int = 120
-    max_concurrent_processes: int = 5
-    max_memory_entries: int = 10000
 
     # Behavioral limits
-    max_iterations: int = 100
     max_tool_calls_per_turn: int = 20
-    max_cost_usd: float = 50.0
 
     files_created_count: int = 0
-    current_concurrent_processes: int = 0
 
     @classmethod
     def for_profile(cls, profile: str) -> "SandboxPolicy":
@@ -151,19 +149,17 @@ class SandboxPolicy:
                 max_file_size_bytes=1024 * 1024,  # 1MB
                 max_files_created=10,
                 exec_timeout_seconds=30,
-                max_iterations=20,
-                max_cost_usd=5.0,
             )
         elif profile == "permissive":
+            # N11/C3: permissive widens limits and commands, never the built-in
+            # credential-store denies. Otherwise `~` as workspace exposes keys.
             return cls(
-                denied_paths=["~/.ssh/*", "~/.gnupg/*"],  # Minimal denials
+                denied_paths=list(cls().denied_paths),
                 denied_commands=["rm -rf /*", "rm -rf /",
                                  "mkfs*"],  # Minimal denials
                 max_file_size_bytes=100 * 1024 * 1024,  # 100MB
                 max_files_created=1000,
                 exec_timeout_seconds=600,
-                max_iterations=200,
-                max_cost_usd=200.0,
             )
         else:  # "standard"
             return cls()  # Defaults are standard profile
@@ -252,6 +248,36 @@ def _is_within_root(path: str, root: str) -> bool:
     return candidate == base or candidate.startswith(base + os.sep)
 
 
+def _pattern_fixed_directory(pattern: str) -> tuple[str, bool]:
+    """Return (fixed prefix or literal directory suffix, has_wildcard).
+
+    Examples: ``~/.ssh/*`` -> (``/home/u/.ssh``, True);
+    ``**/.git/config`` -> (``.git``, True); ``~/.netrc`` ->
+    (``/home/u/.netrc``, False).
+    """
+
+    expanded = str(Path(pattern).expanduser()).replace("\\", "/")
+    parts = [part for part in expanded.split("/") if part]
+    fixed: list[str] = []
+    has_wildcard = False
+    for part in parts:
+        if any(char in part for char in "*?["):
+            has_wildcard = True
+            break
+        fixed.append(part)
+    if not has_wildcard:
+        return expanded, False
+    if fixed:
+        prefix = "/".join(fixed)
+        if expanded.startswith("/"):
+            prefix = "/" + prefix
+        return prefix, True
+    literal = [part for part in parts if not any(char in part for char in "*?[")]
+    if len(literal) >= 2:
+        return literal[-2], True
+    return "", True
+
+
 class PolicyEngine:
     """Evaluates actions against sandbox policies.
 
@@ -292,12 +318,60 @@ class PolicyEngine:
         cap = Capability.FILE_WRITE if write else Capability.FILE_READ
         return self.capabilities.check(cap, path=path)
 
-    def _check_path_boundaries(self, path: str) -> tuple[bool, str]:
-        """Check the deny/allow path lists without a capability check."""
+    def _candidate_path(self, path: str) -> Path:
         candidate = Path(path).expanduser()
         if not candidate.is_absolute() and self.base_path is not None:
             candidate = self.base_path / candidate
-        resolved = candidate.resolve()
+        try:
+            return candidate.resolve()
+        except OSError:
+            return candidate.absolute()
+
+    def protected_directory_pattern(self, path: str) -> str | None:
+        """Return a denied pattern when moving/deleting this dir would bypass it.
+
+        N11: a directory that is a pattern's fixed prefix (``~/.ssh`` for
+        ``~/.ssh/*``), or that contains one, must go to ASK before a rename.
+        """
+
+        candidate = self._candidate_path(path)
+        try:
+            if not candidate.is_dir():
+                return None
+        except OSError:
+            return None
+        candidate_text = os.path.normcase(str(candidate))
+        for pattern in self.policy.denied_paths:
+            prefix, has_wildcard = _pattern_fixed_directory(pattern)
+            if not prefix:
+                continue
+            if not has_wildcard:
+                try:
+                    if os.path.normcase(str(Path(prefix).resolve())) == candidate_text:
+                        return pattern
+                except OSError:
+                    continue
+                continue
+            if "/" not in prefix and "\\" not in prefix and ":" not in prefix:
+                # Leading-wildcard pattern with a literal directory suffix
+                # such as **/.git/config.
+                if candidate.name.casefold() == prefix.casefold():
+                    return pattern
+                continue
+            try:
+                prefix_path = Path(prefix).resolve()
+            except OSError:
+                continue
+            prefix_text = os.path.normcase(str(prefix_path))
+            if candidate_text == prefix_text or prefix_text.startswith(
+                candidate_text + os.sep
+            ):
+                return pattern
+        return None
+
+    def _check_path_boundaries(self, path: str) -> tuple[bool, str]:
+        """Check the deny/allow path lists without a capability check."""
+        resolved = self._candidate_path(path)
         expanded = str(resolved).replace("\\", "/")
         raw = str(path).replace("\\", "/")
         # N11: check the path and every ancestor, so a protected folder cannot
@@ -414,14 +488,11 @@ class PolicyEngine:
         Returns:
             (allowed, reason) tuple.
         """
+        # Pure check (M7): the counter increments in record() on allow, so a
+        # denied approval cannot consume the budget.
         if action == "create_file":
             if self.policy.files_created_count >= self.policy.max_files_created:
                 return False, f"Max files created ({self.policy.max_files_created}) reached"
-            self.policy.files_created_count += 1
-
-        elif action == "spawn_process":
-            if self.policy.current_concurrent_processes >= self.policy.max_concurrent_processes:
-                return False, f"Max concurrent processes ({self.policy.max_concurrent_processes}) reached"
 
         return True, "Within limits"
 
@@ -545,11 +616,14 @@ class PolicyEngine:
         destination: str | None = None,
         command: str | None = None,
         url: str | None = None,
+        action: str | None = None,
     ) -> tuple[bool, str]:
         """Record a successful capability use for scope and rate limits."""
         # source/destination are accepted for a move; the scope rules count
         # the call once, under the primary path.
         del source, destination
+        if action == "create_file":
+            self.policy.files_created_count += 1
         return self.capabilities.use(capability, path=path, command=command, url=url)
 
     def enforce(

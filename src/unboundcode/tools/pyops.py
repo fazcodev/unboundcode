@@ -127,7 +127,14 @@ def _resolve(raw: str, cwd: str | Path, policy: dict[str, Any]) -> Path:
         except ValueError:
             continue
 
-    if matches_denied_globs(candidates, policy.get("denied_globs") or []):
+    approved = {
+        os.path.normcase(os.path.realpath(os.path.expanduser(str(item))))
+        for item in (policy.get("approved_denied_paths") or [])
+        if item
+    }
+    if os.path.normcase(str(path)) not in approved and matches_denied_globs(
+        candidates, policy.get("denied_globs") or []
+    ):
         raise ToolOpError(
             "PERMISSION_DENIED",
             f"Path matches a denied pattern: {path}",
@@ -146,6 +153,21 @@ def matches_denied_globs(candidates: list[str], patterns: list[Any]) -> bool:
                 candidate.lower(), expanded.lower()
             ):
                 return True
+            # N11: a protected directory itself (for ~/.ssh/*) is not a match
+            # for the wildcard, so probe it as a directory.
+            if expanded.endswith("/*") and fnmatch.fnmatch(
+                candidate.rstrip("/") + "/x", expanded
+            ):
+                return True
+            # Check ancestors as well, so a protected nested file is not
+            # reachable by resolving its parent directory.
+            parent = candidate.rstrip("/")
+            while "/" in parent:
+                parent = parent.rsplit("/", 1)[0]
+                if fnmatch.fnmatch(parent, expanded) or fnmatch.fnmatch(
+                    parent.lower(), expanded.lower()
+                ):
+                    return True
     return False
 
 
@@ -272,8 +294,13 @@ def _git_repo_root(start: Path) -> Path | None:
 def _git_global_ignore_path() -> Path:
     """Git's ``core.excludesFile``, or its default XDG location."""
     try:
+        from unboundcode.binaries import resolve_binary
+
+        git = resolve_binary("git", workspace=Path.cwd())
+        if git is None:
+            raise OSError("git unavailable")
         completed = subprocess.run(
-            ["git", "config", "--get", "core.excludesFile"],
+            [git, "config", "--get", "core.excludesFile"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -837,10 +864,25 @@ def scan_secrets(text: str, *, start_line: int = 1) -> list[dict[str, Any]]:
     return findings
 
 
-def _reject_redacted_copy(old: str | None, new: str) -> None:
-    """H6 write guard: refuse a literal [REDACTED] placeholder copied from context."""
+def _added_text(old: str | None, new: str) -> str:
+    """Lines inserted or changed by an edit (whole content for a new file)."""
 
-    if "[REDACTED]" in (new or "") and "[REDACTED]" not in (old or ""):
+    if old is None:
+        return new or ""
+    old_lines = old.splitlines()
+    new_lines = new.splitlines()
+    matcher = difflib.SequenceMatcher(a=old_lines, b=new_lines)
+    added: list[str] = []
+    for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
+        if tag in ("insert", "replace"):
+            added.extend(new_lines[j1:j2])
+    return "\n".join(added)
+
+
+def _reject_redacted_copy(old: str | None, new: str) -> None:
+    """H6 write guard: refuse added lines copying a [REDACTED] placeholder."""
+
+    if "[REDACTED]" in _added_text(old, new):
         raise ToolOpError(
             "REDACTED_PLACEHOLDER",
             "The new content contains [REDACTED]. Use the real value instead of copying the redaction marker, then retry.",
@@ -1320,10 +1362,11 @@ async def shell(
     if not working.is_dir():
         raise ToolOpError("NOT_A_DIR", f"Working directory not found: {working}")
 
-    # C1: wrap the shell in the OS filesystem sandbox when available.
+    # C1: bind the session workspace root, never only a command's working
+    # directory (a subdirectory or an outside allowed path).
     from unboundcode.sandbox import wrap_shell_command
 
-    shell_command, sandbox_warning = wrap_shell_command(command, working)
+    shell_command, sandbox_warning = wrap_shell_command(command, cwd)
 
     from unboundcode.provider_env import (
         is_secret_env_name,
@@ -1418,8 +1461,8 @@ async def shell(
             "touched_paths": [],
         }
 
-    # The configured value is the default, not a ceiling: an explicit timeout
-    # may go up to the 600 s hard maximum.
+    # M7: the policy's exec_timeout_seconds is a real ceiling. An explicit
+    # timeout may exceed the default, never the policy limit.
     requested_timeout = args.get("timeout")
     if requested_timeout is None:
         requested_timeout = caps.get("shell_timeout", limits.SHELL_TIMEOUT)
@@ -1427,7 +1470,11 @@ async def shell(
         timeout = int(requested_timeout)
     except (TypeError, ValueError):
         timeout = int(caps.get("shell_timeout", limits.SHELL_TIMEOUT))
-    timeout = min(max(1, timeout), limits.SHELL_TIMEOUT_MAX)
+    ceiling = min(
+        max(1, int(caps.get("shell_timeout_limit", limits.SHELL_TIMEOUT_MAX))),
+        limits.SHELL_TIMEOUT_MAX,
+    )
+    timeout = min(max(1, timeout), ceiling)
     combined_cap = min(
         int(args.get("max_output_bytes") or caps.get("shell_combined_bytes", limits.SHELL_COMBINED)),
         int(caps.get("shell_combined_bytes", limits.SHELL_COMBINED)),
@@ -1503,6 +1550,20 @@ async def shell(
     output = output.rstrip() or "(No output)"
     if sandbox_warning:
         output = f"{sandbox_warning}\n{output}"
+    if (
+        shell_command != command
+        and process.returncode != 0
+        and re.search(
+            r"permission denied|operation not permitted|read-only file system",
+            stderr_text,
+            re.IGNORECASE,
+        )
+    ):
+        output += (
+            "\n\nThe OS sandbox may have blocked a path. Allow a path for this "
+            "project with /sandbox allow <path> (read-write) or "
+            "/sandbox allow-read <path>."
+        )
     hint = _env_hint(None if timed_out else process.returncode)
     if hint:
         output = f"{output}\n\n{hint}"
@@ -1733,6 +1794,12 @@ def _purge_old_trash(trash: Path, *, max_age_days: int = 30) -> int:
     return removed
 
 
+def purge_old_trash(*, max_age_days: int = 30) -> int:
+    """L4: purge old trash entries once at startup."""
+
+    return _purge_old_trash(_trash_dir(), max_age_days=max_age_days)
+
+
 def delete_file(
     args: dict[str, Any], *, cwd: str | Path, caps: dict[str, Any], policy: dict[str, Any]
 ) -> tuple[str, dict[str, Any]]:
@@ -1778,6 +1845,7 @@ def delete_file(
         raise ToolOpError("DELETE_FAILED", f"Could not delete {raw}: {error}") from error
 
     output = f"Moved {path} to trash: {destination}"
+    output += "\nTrash items older than 30 days are purged automatically."
     if purged:
         output += f"\nPurged {purged} old trash item(s) older than 30 days."
     return output, {

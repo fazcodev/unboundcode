@@ -35,7 +35,16 @@ class BackgroundAgentManager:
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
 
     def _get_job_file(self, job_id: str) -> Path:
-        return self.jobs_dir / f"{job_id}.json"
+        # N10: job ids are filenames; reject anything that could traverse.
+        import re
+
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", str(job_id or "")):
+            raise ValueError("Invalid job id")
+        jobs_dir = self.jobs_dir.resolve()
+        job_file = (jobs_dir / f"{job_id}.json").resolve()
+        if jobs_dir not in job_file.parents:
+            raise ValueError("Invalid job id")
+        return job_file
 
     def _save_job(self, job: BackgroundJob) -> None:
         """Save job state to file."""

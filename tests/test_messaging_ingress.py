@@ -292,7 +292,12 @@ def test_pairing_is_single_use_and_expires(ingress) -> None:
     assert consume_pair_code(expired) is False
 
     code = create_pair_code()
-    assert messenger.pair(Platform.TELEGRAM, "new-chat", code) is True
+    assert (
+        messenger.pair(
+            Platform.TELEGRAM, "new-chat", code, sender_id="new-chat"
+        )
+        is True
+    )
     assert messenger.is_registered(Platform.TELEGRAM, "new-chat") is True
     assert messenger.is_owner(Platform.TELEGRAM, "new-chat") is True
     assert messenger.pair(Platform.TELEGRAM, "second-chat", code) is False

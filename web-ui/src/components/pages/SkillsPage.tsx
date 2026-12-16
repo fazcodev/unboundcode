@@ -30,6 +30,16 @@ interface Skill {
   steps_preview: string[];
 }
 
+interface SkillStep {
+  description: string;
+  command: string | null;
+}
+
+interface SkillDetail {
+  name: string;
+  steps: SkillStep[];
+}
+
 export default function SkillsPage() {
   const [skills, setSkills] = useState<Skill[]>([]);
   const [loading, setLoading] = useState(true);
@@ -42,6 +52,8 @@ export default function SkillsPage() {
   const [runningSkill, setRunningSkill] = useState<string | null>(null);
   const [skillResult, setSkillResult] = useState<string | null>(null);
   const [resultDialogOpen, setResultDialogOpen] = useState(false);
+  const [pendingSkill, setPendingSkill] = useState<SkillDetail | null>(null);
+  const [preparingSkill, setPreparingSkill] = useState<string | null>(null);
 
   useEffect(() => {
     loadSkills();
@@ -61,6 +73,14 @@ export default function SkillsPage() {
       setLoading(false);
     }
   };
+
+  // C4: pages stay mounted, so reload project skills when trust changes.
+  useEffect(() => {
+    const reloadOnTrustChange = () => loadSkills();
+    window.addEventListener("unboundcode:trust-changed", reloadOnTrustChange);
+    return () =>
+      window.removeEventListener("unboundcode:trust-changed", reloadOnTrustChange);
+  }, []);
 
   const createSkill = async () => {
     if (!newSkillName.trim()) return;
@@ -93,10 +113,28 @@ export default function SkillsPage() {
     }
   };
 
+  const prepareRunSkill = async (name: string) => {
+    setPreparingSkill(name);
+    try {
+      const res = await apiFetch(`/api/skills/${encodeURIComponent(name)}`);
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setNotice({ kind: "error", text: "Failed to load skill: " + (data.detail || `HTTP ${res.status}`) });
+        return;
+      }
+      const data = await res.json();
+      setPendingSkill({ name, steps: data.steps || [] });
+    } catch {
+      setNotice({ kind: "error", text: "Failed to load skill steps. Please try again." });
+    } finally {
+      setPreparingSkill(null);
+    }
+  };
+
   const runSkill = async (name: string) => {
     setRunningSkill(name);
     try {
-      const res = await apiFetch(`/api/skills/${name}/run`, {
+      const res = await apiFetch(`/api/skills/${encodeURIComponent(name)}/run`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({}),
@@ -104,6 +142,7 @@ export default function SkillsPage() {
       const data = await res.json();
 
       if (data.success) {
+        setPendingSkill(null);
         setSkillResult(data.response);
         setResultDialogOpen(true);
       } else {
@@ -239,8 +278,8 @@ export default function SkillsPage() {
                         </div>
                         <Button
                           size="sm"
-                          onClick={() => runSkill(skill.name)}
-                          disabled={runningSkill === skill.name}
+                          onClick={() => prepareRunSkill(skill.name)}
+                          disabled={runningSkill === skill.name || preparingSkill === skill.name}
                           className="bg-gradient-to-br from-brand-2 via-brand to-brand-3 hover:brightness-110 shrink-0"
                         >
                           {runningSkill === skill.name ? (
@@ -277,6 +316,56 @@ export default function SkillsPage() {
           )}
         </div>
       </ScrollArea>
+
+      {/* C2: show every step and command before a skill runs. */}
+      <Dialog
+        open={pendingSkill !== null}
+        onOpenChange={(open) => {
+          if (!open && runningSkill === null) setPendingSkill(null);
+        }}
+      >
+        <DialogContent className="max-w-2xl max-h-[80vh]">
+          <DialogHeader>
+            <DialogTitle>Run skill: {pendingSkill?.name}</DialogTitle>
+            <DialogDescription>
+              Check every step and command before UnboundCode starts.
+            </DialogDescription>
+          </DialogHeader>
+          <ScrollArea className="max-h-[50vh]">
+            <ol className="space-y-3 text-sm">
+              {(pendingSkill?.steps || []).map((step, index) => (
+                <li key={index} className="rounded-lg border border-border p-3">
+                  <div className="font-medium">{step.description}</div>
+                  {step.command && (
+                    <pre className="mt-2 overflow-x-auto whitespace-pre-wrap rounded bg-accent/50 p-2 text-xs">
+                      {step.command}
+                    </pre>
+                  )}
+                </li>
+              ))}
+            </ol>
+          </ScrollArea>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => setPendingSkill(null)}
+              disabled={runningSkill !== null}
+            >
+              Cancel
+            </Button>
+            <Button
+              onClick={() => pendingSkill && runSkill(pendingSkill.name)}
+              disabled={runningSkill !== null}
+            >
+              {runningSkill !== null ? (
+                <RefreshCw className="w-4 h-4 animate-spin" />
+              ) : (
+                "Run skill"
+              )}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Result Dialog */}
       <Dialog open={resultDialogOpen} onOpenChange={setResultDialogOpen}>

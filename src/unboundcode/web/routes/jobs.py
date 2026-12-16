@@ -1,9 +1,26 @@
 """Background jobs API routes."""
 
+import re
+from pathlib import Path
+
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 router = APIRouter()
+
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _job_file(job_id: str) -> Path:
+    """Resolve a job file inside the jobs dir (N10: no traversal)."""
+
+    if not _JOB_ID_RE.match(job_id or ""):
+        raise HTTPException(status_code=400, detail="Invalid job id")
+    jobs_dir = (Path.home() / ".unboundcode" / "background_jobs").resolve()
+    job_file = (jobs_dir / f"{job_id}.json").resolve()
+    if jobs_dir not in job_file.parents:
+        raise HTTPException(status_code=400, detail="Invalid job id")
+    return job_file
 
 
 class JobCreateRequest(BaseModel):
@@ -41,7 +58,10 @@ async def get_job(job_id: str):
     from unboundcode.agent.background import BackgroundAgentManager
     
     manager = BackgroundAgentManager()
-    job = manager.get_job_status(job_id)
+    try:
+        job = manager.get_job_status(job_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid job id")
     
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
@@ -76,10 +96,8 @@ async def create_job(request: JobCreateRequest):
 async def cancel_job(job_id: str):
     """Cancel a running job (mark as cancelled)."""
     import json
-    from pathlib import Path
-    
-    jobs_dir = Path.home() / ".unboundcode" / "background_jobs"
-    job_file = jobs_dir / f"{job_id}.json"
+
+    job_file = _job_file(job_id)
     
     if not job_file.exists():
         raise HTTPException(status_code=404, detail="Job not found")
@@ -97,4 +115,6 @@ async def cancel_job(job_id: str):
             else:
                 return {"success": False, "message": f"Job is already {data['status']}"}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        from unboundcode.memstore.secrets import redact
+
+        raise HTTPException(status_code=500, detail=redact(str(e)))

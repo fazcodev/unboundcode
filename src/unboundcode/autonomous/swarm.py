@@ -1302,6 +1302,7 @@ class SwarmOrchestrator:
                 capabilities=capabilities, policy=policy, base_path=integration
             ),
             settings=scoped_settings,
+            project_path=str(integration),
         )
         allowed_tools = {
             "file_read",
@@ -1532,9 +1533,16 @@ class SwarmOrchestrator:
 def a_git(cwd: Path, *args: str):
     import subprocess
 
+    from unboundcode.binaries import resolve_binary
+
+    git = resolve_binary("git", workspace=cwd)
+    if git is None:
+        return subprocess.CompletedProcess(
+            ["git", *args], 1, "", "git was not found in PATH (or points inside the workspace)"
+        )
     try:
         return subprocess.run(
-            ["git", "-C", str(cwd), *args],
+            [git, "-C", str(cwd), *args],
             capture_output=True,
             text=True,
             encoding="utf-8",

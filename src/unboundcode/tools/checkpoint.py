@@ -68,16 +68,21 @@ def _dirty_paths(worktree: Path, config: CheckpointConfig) -> list[str]:
     """
     import subprocess
 
+    from unboundcode.binaries import resolve_binary
+
+    git = resolve_binary("git", workspace=worktree)
+    completed = None
     try:
-        completed = subprocess.run(
-            ["git", "-C", str(worktree), "status", "--porcelain=v1", "-z", "-uall"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-        )
+        if git is not None:
+            completed = subprocess.run(
+                [git, "-C", str(worktree), "status", "--porcelain=v1", "-z", "-uall"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+            )
     except (OSError, subprocess.SubprocessError):
         completed = None
     if completed is not None and completed.returncode == 0:

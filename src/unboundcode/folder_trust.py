@@ -65,12 +65,39 @@ def is_folder_trusted(project_path: str | Path) -> bool:
     return bool(entry["folder"])
 
 
+def _current_hooks_fingerprint(project_path: str | Path) -> str:
+    """Hash the current hook definitions and scripts for this folder."""
+
+    try:
+        import yaml
+
+        from unboundcode.hooks import hooks_fingerprint
+
+        root = Path(project_path).resolve()
+        config_path = root / ".unboundcode" / "hooks.yaml"
+        raw_hooks: list[dict[str, Any]] = []
+        if config_path.exists():
+            data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+            for item in data.get("hooks", []) if isinstance(data, dict) else []:
+                if isinstance(item, dict):
+                    raw_hooks.append(item)
+        return hooks_fingerprint(raw_hooks, root)
+    except Exception:  # noqa: BLE001 - no fingerprint means no hook trust
+        return ""
+
+
 def set_folder_trust(project_path: str | Path, trusted: bool) -> None:
     values = _read_raw()
     key = project_key(project_path)
     entry = _entry(values.get(key))
     entry["folder"] = bool(trusted)
-    if trusted or entry["hooks"]:
+    if trusted:
+        # H3: folder trust approves the hooks that exist now, never a future edit.
+        entry["hooks"] = _current_hooks_fingerprint(project_path)
+    else:
+        # /trust off removes hook trust too; otherwise old hooks keep running.
+        entry["hooks"] = ""
+    if trusted:
         values[key] = entry
     else:
         values.pop(key, None)
@@ -85,13 +112,9 @@ def is_hook_trusted(project_path: str | Path, fingerprint: str) -> bool:
     if os.environ.get(HOOKS_ENV) == "1" or os.environ.get(FOLDER_ENV) == "1":
         return True
     entry = _entry(_read_raw().get(project_key(project_path)))
-    if entry["hooks"] == fingerprint:
-        return True
-    if entry["folder"] and not entry["hooks"]:
-        # First hook load after a folder-trust click approves current hooks.
-        set_hook_trust(project_path, fingerprint)
-        return True
-    return False
+    # H3: the recorded fingerprint must match this exact hook code. An empty
+    # record never auto-trusts hooks added after the folder was trusted.
+    return bool(entry["hooks"]) and entry["hooks"] == fingerprint
 
 
 def set_hook_trust(project_path: str | Path, fingerprint: str) -> None:

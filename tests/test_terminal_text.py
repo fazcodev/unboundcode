@@ -69,6 +69,21 @@ def test_block_row_needs_a_cursor_position() -> None:
     assert block_row(10, 10, 0) is None
 
 
+def test_layout_offsets_track_the_source_text() -> None:
+    """Regression: Rich's wrap drops the breaking space at most wraps, so
+    cumulative-length offsets drifted by one per wrap — caret rows, click
+    mapping, and rendered row slices all shifted on long text (rows looked
+    misaligned and the last row could fall out of the window). Every row
+    must be the exact slice at its offset."""
+    from unboundcode.agent.terminal_text import layout_rows
+
+    text = " ".join(f"word{index}" for index in range(200))
+    rows, offsets = layout_rows(text, "", 69)
+    assert len(rows) > 10
+    for row, offset in zip(rows, offsets):
+        assert text[offset : offset + len(row)] == row
+
+
 def test_large_text_measurement_stays_fast() -> None:
     """Regression: every measurement used to re-render the whole draft
     through Rich (dozens of renders per scroll keypress), so scrolling a
@@ -93,3 +108,15 @@ def test_large_text_measurement_stays_fast() -> None:
         index_at_cell(text, 100, 40, prefix=PREFIX, width=80)
     elapsed = time.perf_counter() - start
     assert elapsed < 0.5, f"scroll measurements took {elapsed:.2f}s for 20 rounds"
+
+
+def test_tabs_and_blank_lines_keep_exact_source_mapping() -> None:
+    from unboundcode.agent.terminal_text import layout_text
+
+    text = "a\tb\n\nc"
+    rows = layout_text(text, 20)
+    assert [row.plain for row in rows] == ["a       b", "", "c"]
+    assert [(row.start, row.end) for row in rows] == [(0, 3), (4, 4), (5, 6)]
+    for index in range(len(text) + 1):
+        row, column = caret_cell(text, index, prefix="", width=20)
+        assert index_at_cell(text, row, column, prefix="", width=20) == index

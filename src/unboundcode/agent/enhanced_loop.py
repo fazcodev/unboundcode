@@ -275,6 +275,7 @@ class EnhancedAgentLoop(AgentEvents):
             self.capability_set,
             self.policy_engine,
             settings=self.settings,
+            project_path=str(self.project_path),
         )
         self.approval_context = ApprovalContext()
         # Streaming/approval events are opt-in; a plain loop is unchanged.
@@ -403,6 +404,8 @@ class EnhancedAgentLoop(AgentEvents):
 
         # ─── Context Engine ───
         self.bootstrap_loader = BootstrapLoader(self.project_path)
+        self._trusted_state = self._trusted_now()
+        self._lsp_trust_asked = False
         # The pruner only trims oversized tool results; compaction measures
         # real tokens and decides what to cut.
         self.context_pruner = ContextPruner()
@@ -507,6 +510,72 @@ class EnhancedAgentLoop(AgentEvents):
             return "\n".join(parts)
         except Exception:
             return ""
+
+    def _trusted_now(self) -> bool:
+        try:
+            from unboundcode.folder_trust import is_folder_trusted
+
+            return is_folder_trusted(self.project_path)
+        except Exception:  # noqa: BLE001 - fail closed
+            return False
+
+    def _build_system_content(self) -> str:
+        return self.system_prompt.format(
+            cwd=self._prompt_cwd(),
+            home=str(Path.home()),
+            session_id=self.conversation_id[:12],
+            security_profile=self.security_profile,
+            routing_profile=self.routing_profile.value,
+            bootstrap_context=self.bootstrap_loader.build_context_prompt(),
+            context_additions=self.context_loader.get_system_prompt_addition(),
+            skills_context=self._build_skills_context(),
+        )
+
+    def refresh_system_prompt(self) -> None:
+        """Reload project docs, skills, and hooks after a trust toggle (C4)."""
+
+        self._trusted_state = self._trusted_now()
+        self.bootstrap_loader.clear_cache()
+        self.context_loader.clear_cache()
+        if self.messages and self.messages[0].role == "system":
+            self.messages[0].content = self._build_system_content()
+
+    def _sync_trust_state(self) -> None:
+        trusted = self._trusted_now()
+        if trusted != getattr(self, "_trusted_state", trusted):
+            self._trusted_state = trusted
+            self.bootstrap_loader.clear_cache()
+            self.context_loader.clear_cache()
+            if self.messages and self.messages[0].role == "system":
+                self.messages[0].content = self._build_system_content()
+
+    def _maybe_prompt_lsp_trust(self, result: Any) -> None:
+        """N3: offer one prompt when the agent first needs diagnostics."""
+
+        if not getattr(self, "interactive", False) or getattr(self, "_lsp_trust_asked", False):
+            return
+        touched = [str(path) for path in (getattr(result, "metadata", {}) or {}).get("touched_paths", [])]
+        if not touched:
+            return
+        try:
+            from unboundcode.lsp.manager import language_for
+
+            if not any(language_for(path) for path in touched):
+                return
+            if self._trusted_now():
+                return
+            self._lsp_trust_asked = True
+            from rich.prompt import Confirm
+
+            if Confirm.ask(
+                "Trust this folder to enable diagnostics?", default=False
+            ):
+                from unboundcode.folder_trust import set_folder_trust
+
+                set_folder_trust(self.project_path, True)
+                self.refresh_system_prompt()
+        except Exception:  # noqa: BLE001 - diagnostics never block a tool
+            pass
 
     def _messages_to_dicts(self) -> list[dict[str, Any]]:
         """Convert Message objects to dicts for pruner/compactor."""
@@ -806,7 +875,14 @@ class EnhancedAgentLoop(AgentEvents):
             await self.hooks_engine.execute_hooks("pre_tool", call.name, call.arguments)
 
             # Execute through the shared executor
-            result = await self.tool_executor.execute(tool, call, repairs=repairs)
+            result = await self.tool_executor.execute(
+                tool,
+                call,
+                repairs=repairs,
+                approved_denied_paths=getattr(outcome, "approved_denied_paths", None),
+            )
+            if result.success:
+                self._maybe_prompt_lsp_trust(result)
 
             # Post-tool hooks
             await self.hooks_engine.execute_hooks(
@@ -1614,26 +1690,9 @@ class EnhancedAgentLoop(AgentEvents):
         self._files_modified_this_task = []
 
         # ─── Initialize System Prompt ───
+        self._sync_trust_state()
         if not self.messages or self.messages[0].role != "system":
-            # Load bootstrap context as formatted string
-            bootstrap_context = self.bootstrap_loader.build_context_prompt()
-
-            # Load UNBOUNDCODE.md context
-            context_additions = self.context_loader.get_system_prompt_addition()
-
-            # Load skills
-            skills_context = self._build_skills_context()
-
-            system_content = self.system_prompt.format(
-                cwd=self._prompt_cwd(),
-                home=str(Path.home()),
-                session_id=self.conversation_id[:12],
-                security_profile=self.security_profile,
-                routing_profile=self.routing_profile.value,
-                bootstrap_context=bootstrap_context,
-                context_additions=context_additions,
-                skills_context=skills_context,
-            )
+            system_content = self._build_system_content()
 
             system_msg = Message(role="system", content=system_content)
             self.messages.insert(0, system_msg)
@@ -1777,7 +1836,7 @@ class EnhancedAgentLoop(AgentEvents):
                             f"[yellow]Trying fallback: {fallback}[/yellow]")
                         fallback_provider = self._provider_for_model(fallback)
                         response = await fallback_provider.chat(
-                            messages=self.messages,
+                            messages=self._model_messages(),
                             tools=tool_definitions,
                         )
                         self._meter.observe(
@@ -1791,7 +1850,7 @@ class EnhancedAgentLoop(AgentEvents):
                     if "empty" in raw_error.lower():
                         try:
                             response = await self.provider.chat(
-                                messages=self.messages,
+                                messages=self._model_messages(),
                                 tools=None,
                             )
                         except Exception:
@@ -2000,7 +2059,7 @@ class EnhancedAgentLoop(AgentEvents):
                 )
                 try:
                     final = await self.provider.chat(
-                        messages=self.messages, tools=None,
+                        messages=self._model_messages(), tools=None,
                     )
                     return final.content or (
                         "I was unable to complete this task — I got stuck "

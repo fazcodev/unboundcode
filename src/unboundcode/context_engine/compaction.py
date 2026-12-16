@@ -874,8 +874,10 @@ class ContextCompactor:
                 request_provider.reasoning_effort = None
                 # No output cap on the request; _cap_summary below still
                 # bounds the stored summary to summary_max_tokens.
+                from unboundcode.redaction import redact_messages_for_model
+
                 response = await request_provider.chat(
-                    messages=self._prompt_message(prompt),
+                    messages=redact_messages_for_model(self._prompt_message(prompt)),
                     tools=None,
                     temperature=0.0,
                     reasoning_effort=None,

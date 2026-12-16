@@ -244,6 +244,7 @@ def create_app(*, dev: bool = False, replay_inbox: bool = True) -> FastAPI:
     # No CORSMiddleware: the UI is same-origin and the dev UI is proxied. If a
     # cross-origin client is ever added, use an exact list and keep this guard.
     app.state.replay_inbox = replay_inbox
+    app.state.dev = bool(dev)
 
     _assert_cors_policy(app)
 

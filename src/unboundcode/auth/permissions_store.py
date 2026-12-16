@@ -68,7 +68,12 @@ def matches_prefix(tool_name: str, command: str, project: str | Path | None = No
     if tool_name != "bash_execute" or not command:
         return False
     text = str(command).strip()
-    if not text or "\n" in text or "\r" in text:
+    if (
+        not text
+        or "\n" in text
+        or "\r" in text
+        or any(ch in _META_CHARS for ch in text)
+    ):
         return False
     data = _load()
     projects = data.get("projects") or {}
@@ -96,7 +101,14 @@ def list_rules(project: str | Path | None = None) -> list[dict[str, str]]:
 
 def add_prefix(prefix: str, command: str = "", *, project: str | Path | None = None) -> bool:
     cleaned = str(prefix or "").strip()
-    if not cleaned:
+    if not cleaned or any(ch in _META_CHARS for ch in cleaned):
+        return False
+    if any(ch in cleaned for ch in ("\n", "\r", "\t")):
+        return False
+    tokens = cleaned.split()
+    if not tokens or len(tokens) > 2:
+        return False
+    if any(not _TOKEN_RE.match(token) for token in tokens):
         return False
     data = _load()
     projects = data.setdefault("projects", {})

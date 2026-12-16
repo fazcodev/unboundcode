@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from rich.console import Console
 from rich.text import Text
 
-from unboundcode.agent import queue_dock
+from unboundcode.agent import prompt_attachment, queue_dock
 from unboundcode.agent.chat_prompt import suggestions_for
 from unboundcode.agent.prompt_history import PromptHistory
 from unboundcode.agent.prompt_queue import PromptQueue
@@ -568,13 +568,14 @@ def test_clicking_a_wrapped_draft_row_places_the_caret() -> None:
         _live_render=SimpleNamespace(_shape=(60, 7)),
         update=lambda *_args, **_kwargs: None,
     )
+    rows, _top, _current = draft_layout(
+        session.state, queue_dock._draft_inner_width(60)
+    )
+    assert len(rows) >= 2
     try:
-        # Bordered fixed-height block (7 painted rows: top border, earlier
-        # hint, 3 draft rows, later hint, bottom border) ending at row 7
-        # starts at row 1; screen row 4 is the second draft row, whose
-        # text starts at index 19 at this width.
+        # The block ends at row 7; screen row 4 is the second draft row.
         session._handle_mouse(MouseEvent("press", 1, 4, 0, 0, cursor_row=7))
-        assert session.state.caret == 19
+        assert session.state.caret == rows[1][0]
     finally:
         session._running = False
 
@@ -1282,6 +1283,35 @@ def test_pgup_browses_history_and_buffers_turn_output(monkeypatch) -> None:
         session.dock.stop()
 
 
+def test_long_draft_shows_a_scrollbar_on_the_right() -> None:
+    draft = " ".join(f"word{index}" for index in range(80))
+    output = _render(
+        QueueUIState(draft=draft, caret=len(draft), view_top=3),
+        PromptQueue(),
+    )
+    assert "█" in output
+    assert "│" in output
+
+
+def test_large_queue_paste_becomes_attachment_and_expands_on_enter(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(prompt_attachment, "paste_directory", lambda: tmp_path)
+    queue = PromptQueue()
+    big = "y" * prompt_attachment.PASTE_ATTACHMENT_CHARS
+    state = reduce_queue_key(QueueUIState(), queue, PasteEvent(big), width=80)
+    assert state.attachments
+    item = state.attachments[0]
+    assert state.draft == item.token
+    assert (tmp_path / item.name).read_text(encoding="utf-8") == big
+    rendered = _render(state, queue)
+    assert item.name in rendered
+    assert "📎" in rendered
+    state = reduce_queue_key(state, queue, "enter", width=80)
+    assert [prompt.text for prompt in queue.snapshot()] == [big]
+    assert state.draft == ""
+
+
 def test_pgup_opens_history_during_a_turn() -> None:
     # Terminals that never deliver wheel reports still need a way in.
     session = QueueInputSession(
@@ -1407,6 +1437,49 @@ def test_queue_dock_height_is_stable_under_scrolling() -> None:
     assert len(heights) == 1
 
 
+def test_framed_wheel_scrolls_even_when_the_dock_never_started(monkeypatch) -> None:
+    """Regression: QueueDock.height returned 0 when the dock held no frame
+    reference (started before the frame existed, or never started), so the
+    framed wheel claim range was empty and every wheel event fell through
+    to the frame — which swallowed it. Wheel-up in queue mode appeared
+    completely stuck. Geometry must come from the live frame."""
+
+    class _Frame:
+        active = True
+        bottom_top = 10
+        bottom_rows = 13
+
+        def handle_mouse(self, event):
+            raise AssertionError("frame must not see wheel over the dock")
+
+        def take_exit_request(self):
+            return False
+
+        def clear_selection(self):
+            pass
+
+        def set_selection(self, *args):
+            pass
+
+    monkeypatch.setattr(queue_dock, "get_frame", lambda: _Frame())
+    session = QueueInputSession(
+        console=Console(file=StringIO(), width=80, height=24, force_terminal=True),
+        queue=PromptQueue(),
+    )
+    session._running = True
+    session._refresh = lambda: None  # type: ignore[method-assign]
+    draft = " ".join(f"word{index}" for index in range(200))
+    session.state.draft = draft
+    session.state.caret = len(draft)
+    assert session.dock._frame is None  # the trap: dock never adopted a frame
+
+    session.handle_key(MouseEvent("wheel", 5, 15, wheel=1))
+    assert session.state.caret == len(draft)
+    assert session.state.view_top is not None
+    assert session.state.view_top < len(draft)
+    session._running = False
+
+
 def test_wheel_over_the_draft_never_releases_to_the_terminal() -> None:
     """Wheel over the dock block belongs to the dock: over a short draft it
     must not hand the wheel to the terminal's scrollback (which scrolls the
@@ -1433,12 +1506,13 @@ def test_wheel_over_the_draft_never_releases_to_the_terminal() -> None:
         session._handle_mouse(MouseEvent("wheel", 5, 3, wheel=1, cursor_row=4))
         assert not session._mouse_released
         assert released == []
-        # Wrapped draft: wheel-up moves the caret up a row.
+        # Wrapped draft: wheel-up scrolls the view and keeps the caret.
         draft = " ".join(f"word{index}" for index in range(200))
         session.state.draft = draft
         session.state.caret = len(draft)
         session._handle_mouse(MouseEvent("wheel", 5, 3, wheel=1, cursor_row=4))
-        assert session.state.caret < len(draft)
+        assert session.state.caret == len(draft)
+        assert session.state.view_top is not None
         assert not session._mouse_released
         assert released == []
 
