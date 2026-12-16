@@ -1487,24 +1487,22 @@ def _pid_alive(pid: int) -> bool:
     except OSError:
         return False
     # A killed child whose parent has not reaped it yet is a zombie:
-    # kill(pid, 0) still succeeds, but the process is not running. On
-    # macOS the supervisor may not reap promptly, so check the state.
-    if sys.platform == "darwin":
-        try:
-            completed = subprocess.run(
-                ["ps", "-p", str(pid), "-o", "state="],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return True
-        state = (completed.stdout or "").strip()
-        if completed.returncode != 0 or not state:
-            return False
-        return not state.startswith("Z")
-    return True
+    # kill(pid, 0) still succeeds, but the process is not running. The
+    # supervisor may not reap promptly on Linux or macOS, so check the state.
+    try:
+        completed = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "state="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    state = (completed.stdout or "").strip()
+    if completed.returncode != 0 or not state:
+        return False
+    return not state.startswith("Z")
 
 
 def _recorded_background_log(pid: int, log_root: Path) -> Path | None:
