@@ -317,7 +317,7 @@ def _macos_command(command: str, project: Path) -> tuple[str | None, str | None]
         "(allow mach*)"
         "(allow ipc*)"
         "(allow sysctl*)"
-        "(allow signal*)"
+        "(allow signal)"
         "(allow file-read-metadata)"
         f"(allow file-read* {_subpaths(read_paths)})"
         f"(allow file-write* {_subpaths(write_paths)})"
