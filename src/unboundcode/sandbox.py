@@ -16,6 +16,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -171,6 +172,7 @@ def _resolve_tool(name: str, workspace: Path) -> str | None:
 
 _BWRAP_OK: dict[str, bool] = {}
 _SANDEXEC_OK: dict[str, bool] = {}
+_SANDEXEC_PROFILE_OK: dict[str, bool] = {}
 
 
 def _bwrap_usable(binary: str) -> bool:
@@ -204,6 +206,26 @@ def _sandbox_exec_usable(binary: str) -> bool:
     except (OSError, subprocess.SubprocessError):
         ok = False
     _SANDEXEC_OK[binary] = ok
+    return ok
+
+
+def _sandbox_profile_usable(binary: str, profile: str) -> bool:
+    """Probe the real profile with the shell and Python used by tools."""
+    key = f"{binary}\0{profile}"
+    if key in _SANDEXEC_PROFILE_OK:
+        return _SANDEXEC_PROFILE_OK[key]
+    probe = f"{shlex.quote(sys.executable)} -c pass"
+    try:
+        completed = subprocess.run(
+            [binary, "-p", profile, "/bin/sh", "-c", probe],
+            capture_output=True,
+            timeout=2,
+            check=False,
+        )
+        ok = completed.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _SANDEXEC_PROFILE_OK[key] = ok
     return ok
 
 
@@ -309,20 +331,34 @@ def _macos_command(command: str, project: Path) -> tuple[str | None, str | None]
             deny_rules.append(f'(deny file-read* file-write* (subpath "{quoted}"))')
         else:
             deny_rules.append(f'(deny file-read* file-write* (literal "{quoted}"))')
+    home = Path.home().resolve()
+    home_rule = ""
+    if str(home) != "/":
+        home_rule = f'(deny file-read* (subpath "{_quote(str(home))}"))'
+    # Recent macOS aborts Apple-signed binaries under a deny-default profile
+    # with narrow read paths, before main() runs. Allow reads globally, hide
+    # the home directory, then re-open only the allowed workspace/toolchain
+    # paths. SBPL rules are last-match-wins.
     profile = (
         "(version 1)"
         "(deny default)"
         "(allow process*)"
+        "(allow process-info*)"
         "(allow network*)"
         "(allow mach*)"
         "(allow ipc*)"
         "(allow sysctl*)"
         "(allow signal)"
-        "(allow file-read-metadata)"
-        f"(allow file-read* {_subpaths(read_paths)})"
-        f"(allow file-write* {_subpaths(write_paths)})"
+        "(allow file-map-executable)"
+        "(allow file-read*)"
+        + home_rule
+        + "(allow file-read-metadata)"
+        + f"(allow file-read* {_subpaths(read_paths)})"
+        + f"(allow file-write* {_subpaths(write_paths)})"
         + "".join(deny_rules)
     )
+    if not _sandbox_profile_usable(binary, profile):
+        return None, None
     argv = [binary, "-p", profile, "/bin/sh", "-c", command]
     return shlex.join(argv), None
 
