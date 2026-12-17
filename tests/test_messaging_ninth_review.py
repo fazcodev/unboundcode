@@ -553,6 +553,7 @@ def test_n68_twilio_account_check_and_normalization() -> None:
 # ── Layer 8: cross-platform runtime (N69) ─────────────────────────────
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows sharing locks only")
 def test_n69_replace_file_retries_windows_sharing_denial(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -290,14 +290,16 @@ def _macos_command(command: str, project: Path) -> tuple[str | None, str | None]
     read_paths.extend(["/private/tmp", "/private/var/folders"])
     write_paths.extend(["/private/tmp", "/private/var/folders"])
 
-    def _quote(path: str) -> str:
-        return path.replace("\\", "\\\\").replace('"', '\\"')
+    def _quote(path: str | Path) -> str:
+        text = str(path)
+        return text.replace("\\", "\\\\").replace('"', '\\"')
 
-    def _subpaths(paths: list[str]) -> str:
+    def _subpaths(paths: list[str | Path]) -> str:
         seen: list[str] = []
         for item in paths:
-            if item not in seen:
-                seen.append(item)
+            text = str(item)
+            if text not in seen:
+                seen.append(text)
         return " ".join(f'(subpath "{_quote(item)}")' for item in seen)
 
     deny_rules = []
