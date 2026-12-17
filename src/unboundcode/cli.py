@@ -372,7 +372,10 @@ def _choose_provider_key(provider: str) -> tuple[bool, str | None]:
     prompt_text = "API key"
     if info.get("custom"):
         prompt_text = "API key (blank for a local server)"
-    value = Prompt.ask(prompt_text, password=True).strip()
+    from unboundcode.agent.terminal_frame import suspended_frame
+
+    with suspended_frame():
+        value = Prompt.ask(prompt_text, password=True).strip()
     if not value:
         if info.get("custom"):
             # A local OpenAI-compatible server commonly accepts no key.
@@ -437,7 +440,10 @@ def _run_provider_change(agent: Any, requested: str | None = None) -> str | None
             searchable=True,
         ) or ""
         if name == CUSTOM_PROVIDER:
-            created = prompt_custom_provider()
+            from unboundcode.agent.terminal_frame import suspended_frame
+
+            with suspended_frame():
+                created = prompt_custom_provider()
             if not created:
                 console.print("[dim]Provider unchanged.[/dim]")
                 return None
@@ -496,22 +502,24 @@ async def _report_context_after_switch(agent: Any) -> None:
         "[yellow]This history is over the new model's hard limit; the next "
         "turn would be rejected.[/yellow]"
     )
-    from unboundcode.agent.terminal_frame import get_frame
+    from unboundcode.agent.terminal_frame import suspended_frame
 
-    frame = get_frame()
-    if frame is not None and frame.active:
-        frame.suspend()
+    with suspended_frame():
+        compact_now = await asyncio.to_thread(
+            Confirm.ask, "Compact now to fit?", True
+        )
+    if not compact_now:
+        console.print("[dim]Run /compaction before the next turn.[/dim]")
+        return
+    _worktree_notice(
+        console, agent, "[cyan]Compacting context…[/cyan]", spin=True
+    )
     try:
-        if not await asyncio.to_thread(Confirm.ask, "Compact now to fit?", True):
-            console.print("[dim]Run /compaction before the next turn.[/dim]")
-            return
-        with console.status("[cyan]Compacting context...", spinner="dots"):
-            await compact()
+        await compact()
     except Exception as error:  # noqa: BLE001 - a failed compaction is reported
         console.print(f"[red]Compaction failed: {error}[/red]")
     finally:
-        if frame is not None and frame.suspended:
-            frame.resume()
+        _clear_frame_notice()
 
 
 def _run_key_change(agent: Any) -> str | None:
@@ -1132,7 +1140,7 @@ def _colorize_diff(text: str) -> str:
 def _print_merge_result(console: Console, result: Any, agent: Any = None) -> None:
     """Render a merge-back outcome (plan §6.5/§6.7).
 
-    Transient outcomes (merged / no_changes / ready / plain refusal) go
+    Transient outcomes (merged / no_changes / plain refusal) go
     to the ephemeral notice; conflict and decisions-needed panels are
     proposals the user must act on, so they stay in the transcript.
     """
@@ -1161,14 +1169,6 @@ def _print_merge_result(console: Console, result: Any, agent: Any = None) -> Non
             agent,
             f"[green]Back in shared mode[/green] — no changes to merge. "
             f"Same session; edits now land in your main checkout. {message}",
-        )
-    elif outcome == "ready":
-        files = getattr(result, "changed_files", []) or []
-        _worktree_notice(
-            console,
-            agent,
-            f"[yellow]Clean merge ready ({len(files)} file(s)); not applied "
-            f"(auto_merge_clean is off).[/yellow] {message}",
         )
     elif outcome == "conflict":
         conflicts = getattr(result, "conflicts", []) or []
@@ -1362,6 +1362,28 @@ async def _await_daemon_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
     return await future
 
 
+def _claim_open_session(agent: Any) -> None:
+    """Hold this process's open lock for the chat session.
+
+    A fresh chat starts without ``--session``, so it never passed the startup
+    lock check. Claiming here keeps another terminal from deleting the active
+    session while this process is still writing to it.
+    """
+
+    from unboundcode.sessions.open_lock import SessionBusy, acquire_session_open
+
+    store = getattr(agent, "session_store", None)
+    key = getattr(agent, "session_key", None)
+    if store is None or key is None:
+        return
+    try:
+        handle = acquire_session_open(store.sessions_dir, key)
+    except SessionBusy as busy:
+        console.print(f"[red]{busy}[/red]")
+        raise typer.Exit(1) from busy
+    agent._open_session_lock = handle
+
+
 def _run_chat(
     message: str | None = None,
     provider_override: str | None = None,
@@ -1541,6 +1563,8 @@ def _run_chat(
         )
         if not headless:
             console.print("[dim]Mode: Classic[/dim]")
+
+    _claim_open_session(agent)
 
     # A session keeps the model and effort it was left with. A fresh session
     # has no record, so it uses the saved defaults from provider setup.
@@ -1870,7 +1894,7 @@ def _run_chat(
                 f"as {host.profile}.[/green]"
             )
 
-        async def _cancel_attaches() -> None:
+        async def _cancel_attaches() -> bool:
             """Cancel and await handshakes before taking the lock again."""
 
             nonlocal attach_tasks
@@ -1879,6 +1903,7 @@ def _run_chat(
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+            return bool(pending)
 
         from unboundcode.agent.chat_prompt import read_line as read_chat_line
         from unboundcode.agent.chat_prompt import set_command_state_provider
@@ -2057,24 +2082,18 @@ def _run_chat(
                 continue
 
             if user_input.lower() == "/key":
-                from unboundcode.agent.terminal_frame import suspended_frame
-
-                with suspended_frame():
-                    await asyncio.to_thread(_run_key_change, agent)
+                await asyncio.to_thread(_run_key_change, agent)
                 continue
 
             if user_input.lower() == "/provider" or user_input.lower().startswith(
                 "/provider "
             ):
                 requested = user_input.split(maxsplit=1)
-                from unboundcode.agent.terminal_frame import suspended_frame
-
-                with suspended_frame():
-                    changed = await asyncio.to_thread(
-                        _run_provider_change,
-                        agent,
-                        requested[1].strip() if len(requested) > 1 else None,
-                    )
+                changed = await asyncio.to_thread(
+                    _run_provider_change,
+                    agent,
+                    requested[1].strip() if len(requested) > 1 else None,
+                )
                 if changed:
                     await _report_context_after_switch(agent)
                 continue
@@ -2083,14 +2102,11 @@ def _run_chat(
                 "/models "
             ):
                 requested = user_input.split(maxsplit=1)
-                from unboundcode.agent.terminal_frame import suspended_frame
-
-                with suspended_frame():
-                    changed = await asyncio.to_thread(
-                        _run_model_change,
-                        agent,
-                        requested[1].strip() if len(requested) > 1 else None,
-                    )
+                changed = await asyncio.to_thread(
+                    _run_model_change,
+                    agent,
+                    requested[1].strip() if len(requested) > 1 else None,
+                )
                 if changed:
                     await _report_context_after_switch(agent)
                 continue
@@ -2158,10 +2174,13 @@ def _run_chat(
                     switch_session,
                 )
 
-                current = str(
-                    getattr(agent, "session_key", "")
-                    or getattr(agent, "conversation_id", "")
-                )
+                current_key = getattr(agent, "session_key", None)
+                if current_key:
+                    current = str(current_key)
+                else:
+                    current_id = str(getattr(agent, "conversation_id", "") or "")
+                    current = f"agent:unboundcode:{current_id}" if current_id else ""
+                session_store = getattr(agent, "session_store", None)
                 stop_browsing = threading.Event()
                 try:
                     selected = await asyncio.to_thread(
@@ -2169,6 +2188,7 @@ def _run_chat(
                         console,
                         limit=20,
                         current_key=current,
+                        store=session_store,
                         stop=stop_browsing,
                     )
                 except KeyboardInterrupt:
@@ -2179,7 +2199,7 @@ def _run_chat(
                     break
                 if not selected or selected == current:
                     continue
-                if hosts:
+                if _live_attachment_hosts(hosts):
                     console.print(
                         "[yellow]Detach the chat attachment first (/detach), "
                         "then switch sessions.[/yellow]"
@@ -2253,31 +2273,60 @@ def _run_chat(
                 if profile not in ("developer", "full"):
                     console.print("[yellow]Profile must be full or developer.[/yellow]")
                     continue
-                from unboundcode.messaging import Platform
+                from unboundcode.messaging import Platform, get_messenger
                 from unboundcode.messaging_attach import (
                     AttachmentStore,
                     await_attachment,
                     make_attach_code,
                 )
 
+                platform = Platform(platform_name)
+                messenger = get_messenger()
+                adapter = messenger.adapters.get(platform)
+                if adapter is None or not adapter.is_configured():
+                    console.print(
+                        f"[red]{platform_name.title()} is not configured.[/red] "
+                        f"Run [bold]unboundcode messaging setup {platform_name}[/bold] first."
+                    )
+                    continue
+                if messenger.get_transport(platform) == "webhook":
+                    console.print(
+                        f"[red]{platform_name.title()} uses webhooks, but an "
+                        "attachment needs polling.[/red]\n"
+                        f"Run [bold]unboundcode messaging setup {platform_name}[/bold] "
+                        "to use polling, or use the web server."
+                    )
+                    continue
+                if not (
+                    hasattr(adapter, "get_updates")
+                    or hasattr(adapter, "receive_notification")
+                ):
+                    console.print(
+                        f"[red]{platform_name.title()} does not support polling "
+                        "attachments.[/red]"
+                    )
+                    continue
                 key = str(
                     getattr(agent, "session_key", "") or agent.conversation_id
                 )
-                await _cancel_attaches()
-                for host in list(hosts):
-                    await host.detach("replaced")
-                hosts.clear()
+                # Create the code before detaching an existing host, so a
+                # store error (or missing config above) cannot drop the current
+                # attachment.
                 try:
                     store = AttachmentStore()
                     store.prune_stale()
                     code = make_attach_code(
-                        Platform(platform_name), profile, key, store=store
+                        platform, profile, key, store=store
                     )
                 except Exception as error:
                     console.print(
                         f"[red]Could not create an attach code: {error}[/red]"
                     )
                     continue
+                await _cancel_attaches()
+                for host in _live_attachment_hosts(hosts):
+                    await host.detach("replaced")
+                hosts.clear()
                 console.print(Panel(
                     f"Send [bold]/attach {code}[/bold] from {platform_name}.\n"
                     f"Profile: {profile}. The code expires in 10 minutes.\n"
@@ -2287,7 +2336,7 @@ def _run_chat(
                 task = asyncio.create_task(
                     await_attachment(
                         agent,
-                        Platform(platform_name),
+                        platform,
                         key,
                         code,
                         store=store,
@@ -2311,13 +2360,18 @@ def _run_chat(
                 continue
 
             if user_input.lower() == "/detach":
-                await _cancel_attaches()
-                if not hosts:
-                    console.print("[dim]No attachment is active.[/dim]")
-                else:
-                    for host in list(hosts):
+                cancelled = await _cancel_attaches()
+                live = _live_attachment_hosts(hosts)
+                if live:
+                    console.print("[dim]Detaching active chat...[/dim]")
+                    for host in live:
                         await host.detach("requested")
                     hosts.clear()
+                    console.print("[green]Detached.[/green]")
+                elif cancelled:
+                    console.print("[dim]Attach cancelled.[/dim]")
+                else:
+                    console.print("[dim]No attachment is active.[/dim]")
                 continue
 
             if user_input.lower() == "/attachments":
@@ -2327,7 +2381,9 @@ def _run_chat(
                     getattr(agent, "session_key", "") or agent.conversation_id
                 )
                 try:
-                    records = AttachmentStore().for_session(key)
+                    store = AttachmentStore()
+                    store.prune_stale()
+                    records = store.for_session(key)
                 except Exception as error:
                     console.print(
                         f"[red]Could not read attachments: {error}[/red]"
@@ -2343,17 +2399,15 @@ def _run_chat(
                     )
                 continue
 
-            from unboundcode.agent.terminal_frame import suspended_frame
             from unboundcode.cli_memory import handle_forget_command
 
-            with suspended_frame():
-                forgotten = await handle_forget_command(
-                    user_input,
-                    service=getattr(agent, "memory_service", None),
-                    session_id=str(
-                        getattr(agent, "conversation_id", "") or "cli"
-                    ),
-                )
+            forgotten = await handle_forget_command(
+                user_input,
+                service=getattr(agent, "memory_service", None),
+                session_id=str(
+                    getattr(agent, "conversation_id", "") or "cli"
+                ),
+            )
             if forgotten:
                 continue
 
@@ -2410,6 +2464,13 @@ def _run_chat(
                         disabled_roles=swarm_disabled_roles,
                         auto_roles=swarm_auto_roles,
                         default_effort=getattr(agent.provider, "reasoning_effort", "") or "",
+                        # Isolated sessions: keep workers on the canonical main
+                        # project's memory/checkpoint namespace (plan §8).
+                        canonical_project_path=getattr(
+                            getattr(agent, "runtime", None),
+                            "canonical_project_path",
+                            None,
+                        ),
                     )
                     result = await orchestrator.execute(task_text)
                 except Exception as error:
@@ -4021,6 +4082,19 @@ def usage_export(
 
 # ─── Messaging Commands ─────────────────────────────────────────
 
+def _messaging_status_text(info: dict[str, Any]) -> str:
+    """Short Rich status label shared by the messaging CLI views."""
+
+    if not info.get("configured"):
+        return "[dim]Not configured[/dim]"
+    transport = str(info.get("transport") or "")
+    if transport == "unconfigured":
+        return "[yellow]Needs setup[/yellow] (set service.public_base_url)"
+    if transport:
+        return f"[green]✓ Connected[/green] [dim]({transport})[/dim]"
+    return "[green]✓ Connected[/green]"
+
+
 @messaging_app.callback(invoke_without_command=True)
 def messaging_default(ctx: typer.Context) -> None:
     """Show messaging integration status."""
@@ -4049,17 +4123,25 @@ def messaging_default(ctx: typer.Context) -> None:
 
     platforms = status.get("platforms", {})
     for name, info in platforms.items():
-        configured = info.get("configured", False)
         chats = info.get("registered_chats", 0)
-        status_text = "[green]✓ Connected[/green]" if configured else "[dim]Not configured[/dim]"
         table.add_row(
             name.title(),
-            status_text,
+            _messaging_status_text(info),
             str(chats),
             f"unboundcode messaging setup {name}",
         )
 
     console.print(table)
+    if status.get("last_error"):
+        console.print(f"[yellow]Last error:[/yellow] {status['last_error']}")
+    if any(
+        info.get("configured") and info.get("registered_chats", 0) == 0
+        for info in platforms.values()
+    ):
+        console.print(
+            "[dim]No paired chats. Run [bold]unboundcode messaging pair[/bold] "
+            "and send [cyan]/pair <code>[/cyan] from your chat.[/dim]"
+        )
 
 
 @messaging_app.command("setup")
@@ -4068,8 +4150,9 @@ def messaging_setup(
                                    help="Platform: telegram, whatsapp, or webhook"),
 ) -> None:
     """Set up a messaging integration interactively."""
-    from unboundcode.messaging import get_messenger
+    from unboundcode.messaging import get_messenger, is_valid_webhook_url
 
+    platform = platform.strip().lower()
     messenger = get_messenger()
 
     if platform == "telegram":
@@ -4081,34 +4164,44 @@ def messaging_setup(
             title="🤖 Telegram",
             border_style="blue",
         ))
-        token = typer.prompt("Bot token")
+        token = typer.prompt("Bot token", hide_input=True).strip()
         if not token or ":" not in token:
             console.print(
                 "[red]Invalid token format. It should contain a colon (:)[/red]")
             raise typer.Exit(1)
 
-        messenger.configure_telegram(token)
-
-        # Verify
+        # Verify before saving, so a bad token cannot replace a working setup.
         import asyncio as _asyncio
-        from unboundcode.messaging import TelegramAdapter
-        tg = TelegramAdapter(bot_token=token)
-        bot_info = _asyncio.run(tg.get_me())
-        _asyncio.run(tg.close())
 
-        if bot_info:
+        from unboundcode.messaging import TelegramAdapter
+
+        async def _probe_telegram() -> dict:
+            tg = TelegramAdapter(bot_token=token)
+            try:
+                return await tg.get_me()
+            finally:
+                await tg.close()
+
+        bot_info = _asyncio.run(_probe_telegram())
+        if not bot_info:
             console.print(
-                f"\n[green]✓ Connected![/green] Bot: @{bot_info.get('username', '?')}")
-            console.print(
-                "\n[dim]Next steps:[/dim]\n"
-                "  1. Message your bot on Telegram\n"
-                "  2. Send [cyan]/start[/cyan] to register for notifications\n"
-                "  3. Use [cyan]/task <description>[/cyan] to submit tasks\n\n"
-                "[dim]If using a public URL, the webhook is set automatically when you run the web server.[/dim]"
+                "[red]Could not verify bot token — "
+                "configuration was not changed.[/red]"
             )
-        else:
-            console.print(
-                "[yellow]⚠ Could not verify token — check it and try again.[/yellow]")
+            raise typer.Exit(1)
+
+        messenger.configure_telegram(token)
+        console.print(
+            f"\n[green]✓ Connected![/green] Bot: @{bot_info.get('username', '?')}")
+        console.print(
+            "\n[dim]Next steps:[/dim]\n"
+            "  1. Run [cyan]unboundcode messaging pair[/cyan] for a pairing code\n"
+            "  2. Send [cyan]/pair <code>[/cyan] to your bot on Telegram\n"
+            "  3. Send /help or a message to chat, or /task <description>\n"
+            "  4. Restart the daemon or dashboard if it is already running.\n"
+            "[dim]Webhooks are configured from the dashboard when "
+            "service.public_base_url is set.[/dim]"
+        )
 
     elif platform == "whatsapp":
         # Choose backend
@@ -4146,40 +4239,55 @@ def messaging_setup(
                 border_style="green",
             ))
             instance_id = typer.prompt("Instance ID")
-            api_token = typer.prompt("API Token")
+            api_token = typer.prompt("API Token", hide_input=True)
             owner_phone = typer.prompt(
                 "Your phone number (with country code, e.g. +1234567890)",
                 default="",
             )
 
+            # Verify connection before saving, so bad credentials cannot
+            # replace a working setup.
+            import asyncio as _asyncio
+
+            from unboundcode.messaging import WhatsAppGreenAPIAdapter
+
+            async def _probe_green() -> dict:
+                wa = WhatsAppGreenAPIAdapter(
+                    instance_id=instance_id, api_token=api_token)
+                try:
+                    return await wa.get_state()
+                finally:
+                    await wa.close()
+
+            state = _asyncio.run(_probe_green())
+            if not state or "error" in state:
+                console.print(
+                    "[red]Could not verify Green API credentials — "
+                    "configuration was not changed.[/red]"
+                )
+                raise typer.Exit(1)
+
             messenger.configure_whatsapp_green(
                 instance_id, api_token, owner_phone)
             console.print(
-                f"\n[green]✓ WhatsApp (Green API) configured![/green]")
+                "\n[green]✓ WhatsApp (Green API) configured![/green]")
 
-            # Verify connection
-            import asyncio as _asyncio
-            from unboundcode.messaging import WhatsAppGreenAPIAdapter
-            wa = WhatsAppGreenAPIAdapter(
-                instance_id=instance_id, api_token=api_token)
-            state = _asyncio.run(wa.get_state())
-            _asyncio.run(wa.close())
-
-            if state:
-                status = state.get("stateInstance", "unknown")
-                console.print(f"  Instance state: [cyan]{status}[/cyan]")
-                if status == "authorized":
-                    console.print("  [green]✓ Phone is connected![/green]")
-                else:
-                    console.print(
-                        "  [yellow]⚠ Scan the QR code in your Green API dashboard[/yellow]")
+            status = state.get("stateInstance", "unknown")
+            console.print(f"  Instance state: [cyan]{status}[/cyan]")
+            if status == "authorized":
+                console.print("  [green]✓ Phone is connected![/green]")
+            else:
+                console.print(
+                    "  [yellow]⚠ Scan the QR code in your Green API dashboard[/yellow]")
 
             console.print(
                 "\n[dim]Next steps:[/dim]\n"
                 "  1. Make sure your phone is connected (QR scanned)\n"
-                "  2. Start the daemon: [cyan]unboundcode agent start[/cyan]\n"
-                "  3. WhatsApp polling starts automatically!\n"
-                "  4. Send a message to your WhatsApp to chat with the AI"
+                "  2. Run [cyan]unboundcode messaging pair[/cyan] for a pairing code\n"
+                "  3. Send [cyan]/pair <code>[/cyan] from your WhatsApp\n"
+                "  4. Start the daemon: [cyan]unboundcode agent start[/cyan]\n"
+                "  5. Send a message to chat. Restart a running daemon to apply "
+                "changes."
             )
         else:
             console.print(Panel(
@@ -4190,21 +4298,47 @@ def messaging_setup(
                 title="📱 WhatsApp (Twilio)",
                 border_style="green",
             ))
-            account_sid = typer.prompt("Account SID")
-            auth_token = typer.prompt("Auth Token", hide_input=True)
+            account_sid = typer.prompt("Account SID").strip()
+            auth_token = typer.prompt("Auth Token", hide_input=True).strip()
             from_number = typer.prompt(
                 "WhatsApp From number",
                 default="whatsapp:+14155238886",
-            )
+            ).strip()
+
+            # Verify credentials before saving, so a bad token cannot replace
+            # a working setup.
+            import asyncio as _asyncio
+
+            from unboundcode.messaging import WhatsAppAdapter
+
+            async def _probe_twilio() -> dict:
+                wa = WhatsAppAdapter(
+                    account_sid=account_sid,
+                    auth_token=auth_token,
+                    from_number=from_number,
+                )
+                try:
+                    return await wa.get_account()
+                finally:
+                    await wa.close()
+
+            if not _asyncio.run(_probe_twilio()):
+                console.print(
+                    "[red]Could not verify Twilio credentials — "
+                    "configuration was not changed.[/red]"
+                )
+                raise typer.Exit(1)
 
             messenger.configure_whatsapp(account_sid, auth_token, from_number)
-            console.print(f"\n[green]✓ WhatsApp (Twilio) configured![/green]")
+            console.print("\n[green]✓ WhatsApp (Twilio) configured![/green]")
             console.print(
                 "\n[dim]Next steps:[/dim]\n"
                 "  1. Follow the Twilio sandbox instructions to link your phone\n"
                 "  2. Set the Twilio webhook URL to your server's:\n"
                 "     [cyan]/api/messaging/whatsapp/webhook[/cyan]\n"
-                "  3. Send a message to test the integration"
+                "  3. Run [cyan]unboundcode messaging pair[/cyan] and send "
+                "[cyan]/pair <code>[/cyan] from WhatsApp\n"
+                "  4. Send a message to test. Restart a running web server to apply changes."
             )
 
     elif platform == "webhook":
@@ -4215,11 +4349,30 @@ def messaging_setup(
             title="🔗 Webhook",
             border_style="yellow",
         ))
-        url = typer.prompt("Webhook URL")
-        secret = typer.prompt("Webhook secret (optional)", default="")
+        url = typer.prompt("Webhook URL").strip()
+        if not is_valid_webhook_url(url):
+            console.print(
+                "[red]Webhook URL must be an absolute http:// or https:// URL.[/red]"
+            )
+            raise typer.Exit(1)
+        secret = typer.prompt("Webhook secret (optional)", default="").strip()
+        generated = not secret
+        if generated:
+            import secrets as _secrets
+
+            secret = _secrets.token_urlsafe(32)
 
         messenger.configure_webhook(url, secret)
         console.print(f"\n[green]✓ Webhook configured![/green] → {url}")
+        if generated:
+            console.print(
+                f"[yellow]Generated signing secret:[/yellow] [bold]{secret}[/bold]\n"
+                "[dim]Save it now. It is stored locally and not shown again.[/dim]"
+            )
+        console.print(
+            "[dim]Run unboundcode messaging pair and send /pair <code> from the "
+            "chat; restart a running daemon or dashboard to apply changes.[/dim]"
+        )
 
     else:
         console.print(f"[red]Unknown platform: {platform}[/red]")
@@ -4256,10 +4409,16 @@ def messaging_status() -> None:
         chats = info.get("registered_chats", 0)
         if configured:
             transport = info.get("transport", "unknown")
-            console.print(
-                f"[green]✓[/green] {name.title()}: Connected "
-                f"({chats} chat{'s' if chats != 1 else ''}, {transport})"
-            )
+            if transport == "unconfigured":
+                console.print(
+                    f"[yellow]![/yellow] {name.title()}: Needs setup — "
+                    "webhook transport requires service.public_base_url"
+                )
+            else:
+                console.print(
+                    f"[green]✓[/green] {name.title()}: Connected "
+                    f"({chats} chat{'s' if chats != 1 else ''}, {transport})"
+                )
             if chats == 0:
                 console.print(
                     "[dim]  No paired chats. Run 'unboundcode messaging pair'.[/dim]"
@@ -4278,9 +4437,11 @@ def messaging_test(
                                   help="Chat ID / phone number to send test to"),
 ) -> None:
     """Send a test message to verify integration works."""
-    from unboundcode.messaging import get_messenger, Platform, OutgoingMessage
     import asyncio as _asyncio
 
+    from unboundcode.messaging import Platform, get_messenger
+
+    platform = platform.strip().lower()
     messenger = get_messenger()
 
     try:
@@ -4295,18 +4456,28 @@ def messaging_test(
             f"[red]{platform} is not configured. Run: unboundcode messaging setup {platform}[/red]")
         raise typer.Exit(1)
 
-    success = _asyncio.run(adapter.send(OutgoingMessage(
-        platform=plat,
-        chat_id=chat_id,
-        text="🤖 *UnboundCode Test*\n\nThis is a test message from UnboundCode. Your messaging integration is working!",
-    )))
+    # Use Messenger.send so the test message passes the same redaction as
+    # every other outbound message.
+    success = _asyncio.run(messenger.send(
+        "🤖 *UnboundCode Test*\n\nThis is a test message from "
+        "UnboundCode. Your messaging integration is working!",
+        plat,
+        chat_id,
+    ))
 
     if success:
         console.print(
             f"[green]✓ Test message sent to {chat_id} via {platform}![/green]")
     else:
         console.print(
-            f"[red]✗ Failed to send test message. Check your credentials.[/red]")
+            "[red]✗ Failed to send test message. Check your credentials.[/red]")
+        detail = str(
+            getattr(adapter, "_last_error", "")
+            or getattr(adapter, "_last_api_error", "")
+            or ""
+        )
+        if detail:
+            console.print(f"[dim]{messenger._redact_secrets(detail)}[/dim]")
 
 
 @messaging_app.command("remove")
@@ -4315,9 +4486,11 @@ def messaging_remove(
                                    help="Platform to remove: telegram, whatsapp, or webhook"),
 ) -> None:
     """Remove a messaging integration."""
-    from unboundcode.messaging import get_messenger, Platform
     import asyncio as _asyncio
 
+    from unboundcode.messaging import Platform, get_messenger
+
+    platform = platform.strip().lower()
     messenger = get_messenger()
 
     try:
@@ -4326,16 +4499,43 @@ def messaging_remove(
         console.print(f"[red]Invalid platform: {platform}[/red]")
         raise typer.Exit(1)
 
-    if plat in messenger.adapters:
-        adapter = messenger.adapters.pop(plat)
+    adapter = messenger.remove_platform(plat)
+    if adapter is not None:
         if hasattr(adapter, "close"):
             _asyncio.run(adapter.close())
-        messenger._registered_chats[plat] = set()
-        messenger._save_config()
         console.print(
             f"[green]✓ {platform.title()} integration removed.[/green]")
     else:
         console.print(f"[dim]{platform.title()} was not configured.[/dim]")
+
+
+def _install_stop_handlers(loop: Any, stop: Any) -> None:
+    """Install SIGINT/SIGTERM stop callbacks when the loop supports them.
+
+    N43: Windows ProactorEventLoop raises NotImplementedError, which made
+    `unboundcode messaging listen` exit before polling started. Ctrl+C still
+    cancels the polling task and releases the lock.
+    """
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass
+
+
+def _live_attachment_hosts(hosts: list[Any]) -> list[Any]:
+    """Drop hosts that already stopped and return the live ones (N44)."""
+
+    live = [
+        host
+        for host in hosts
+        if not getattr(
+            getattr(host, "_stop", None), "is_set", lambda: False
+        )()
+    ]
+    hosts[:] = live
+    return live
 
 
 @messaging_app.command("listen")
@@ -4345,13 +4545,15 @@ def messaging_listen() -> None:
     This is the easiest way to use UnboundCode via Telegram:
       1. Create a bot with @BotFather
       2. Run: unboundcode messaging setup telegram
-      3. Run: unboundcode messaging listen
-      4. Message your bot on Telegram — it responds!
+      3. Run: unboundcode messaging pair (send /pair <code> to the bot)
+      4. Run: unboundcode messaging listen
+      5. Message your bot on Telegram — it responds!
 
     Press Ctrl+C to stop.
     """
-    from unboundcode.messaging import get_messenger, Platform, TelegramAdapter, create_chat_handler
     import asyncio as _asyncio
+
+    from unboundcode.messaging import Platform, TelegramAdapter, get_messenger
 
     messenger = get_messenger()
     tg = messenger.adapters.get(Platform.TELEGRAM)
@@ -4361,35 +4563,50 @@ def messaging_listen() -> None:
         console.print(
             "Run [bold]unboundcode messaging setup telegram[/bold] first.")
         raise typer.Exit(1)
+    if messenger.get_transport(Platform.TELEGRAM) == "webhook":
+        console.print(
+            "[red]Telegram is configured for webhooks.[/red]\n"
+            "Use the dashboard/web server, or run "
+            "[bold]unboundcode messaging setup telegram[/bold] to return to polling."
+        )
+        raise typer.Exit(1)
+
+    status = messenger.get_status()
+    paired = int(
+        status.get("platforms", {}).get("telegram", {}).get("registered_chats", 0)
+    )
 
     async def _run() -> None:
-        # Wire up the LLM chat handler so free-form messages get AI responses
-        chat_handler = create_chat_handler()
-        messenger.set_handler(chat_handler)
-
+        # Messenger.__init__ already installs the default chat handler with
+        # persisted history (finding 2 + N10); no override is needed here.
         bot_info = await tg.get_me()
         bot_name = bot_info.get("username", "unknown")
         console.print(f"[bold green]🤖 Listening as @{bot_name}[/bold green]")
-        console.print(
-            "[dim]AI chat enabled — send any message to talk to the LLM[/dim]")
+        if paired == 0:
+            console.print(
+                "[yellow]No paired Telegram chat yet.[/yellow] Run "
+                "[bold]unboundcode messaging pair[/bold] in another terminal, "
+                "then send [cyan]/pair <code>[/cyan] to the bot."
+            )
+        else:
+            console.print(
+                "[dim]AI chat enabled — send any message to talk to the LLM[/dim]")
         console.print(
             "[dim]Commands: /help /model /task /status /usage /jobs /clear[/dim]")
         console.print(
             "[dim]Press Ctrl+C to stop.[/dim]\n")
 
         stop = _asyncio.Event()
-
-        def _handle_signal() -> None:
-            stop.set()
-
-        loop = _asyncio.get_event_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, _handle_signal)
+        loop = _asyncio.get_running_loop()
+        _install_stop_handlers(loop, stop)
 
         await tg.start_polling(messenger, shutdown_event=stop)
         console.print("\n[dim]Stopped.[/dim]")
 
-    _asyncio.run(_run())
+    try:
+        _asyncio.run(_run())
+    except KeyboardInterrupt:
+        console.print("\n[dim]Stopped.[/dim]")
 
 
 # ─── Scan / Discover Command ────────────────────────────────────

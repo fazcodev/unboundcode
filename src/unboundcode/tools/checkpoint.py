@@ -177,6 +177,7 @@ class CheckpointCreateTool(Tool):
         paths: Any = None,
         cwd: str | None = None,
         session_key: str = "",
+        project_root: str | None = None,
         **kwargs: Any,
     ) -> ToolResult:
         settings = get_settings()
@@ -187,7 +188,8 @@ class CheckpointCreateTool(Tool):
                 error="Checkpoints are disabled",
                 metadata={"code": "CHECKPOINT_DISABLED", "touched_paths": []},
             )
-        worktree, project = _worktree(cwd)
+        worktree, default_project = _worktree(cwd)
+        project = Path(project_root) if project_root else default_project
         config = settings.checkpoint
         selected = _normalize_paths(paths)
         from_dirty = selected is None

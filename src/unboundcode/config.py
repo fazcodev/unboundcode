@@ -393,13 +393,14 @@ class WorkspaceConfig(BaseModel):
     """
 
     default_mode: Literal["shared", "isolated"] = "shared"
-    # Clean merge-backs apply without prompting; conflicts always prompt.
-    auto_merge_clean: bool = True
     # Provisioning guardrails for the isolated snapshot.
     max_snapshot_bytes: int = 2 * 1024 * 1024 * 1024
     max_snapshot_files: int = 200_000
     # Delete the hidden workspace after a successful merge-back.
     keep_after_merge: bool = False
+    # How often (seconds) the agent checks main for new changes while it
+    # works in an isolated workspace. 0 checks before every model request.
+    main_check_interval_seconds: float = Field(default=10.0, ge=0.0)
 
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})

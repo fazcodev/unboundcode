@@ -55,14 +55,17 @@ def test_provision_non_git_directory(tmp_path: Path):
     (main / "x.txt").write_text("x\n", encoding="utf-8")
     (main / "node_modules").mkdir()
     (main / "node_modules" / "junk.js").write_text("junk\n", encoding="utf-8")
+    (main / ".unboundcode").mkdir()
+    (main / ".unboundcode" / "memory.db").write_text("hidden\n", encoding="utf-8")
     (main / ".env").write_text("SECRET=1\n", encoding="utf-8")
 
     workspace = _manager(tmp_path).provision(main, "sess-2")
 
     assert workspace.is_git_main is False
     assert (workspace.repo / "x.txt").read_text(encoding="utf-8") == "x\n"
-    # Excludes honored: ignored dirs and checkpoint secret patterns.
+    # Excludes honored: ignored dirs, .unboundcode internals, secret patterns.
     assert not (workspace.repo / "node_modules").exists()
+    assert not (workspace.repo / ".unboundcode").exists()
     assert not (workspace.repo / ".env").exists()
 
 
@@ -438,6 +441,9 @@ def test_checkpoint_inside_isolated_workspace(tmp_path: Path, monkeypatch: pytes
         summary = await executor.end_batch()
         assert summary is not None
         checkpoint_id = summary.checkpoint_id
+        # The checkpoint record keeps the canonical project root, not the
+        # hidden workspace repo path.
+        assert executor.checkpoint_recorder().project == Path(workspace.project_root)
         # Restore the checkpoint inside the workspace. checkpoint_restore
         # is a native tool (not a runtime op), so call it directly with
         # cwd pinned to the workspace repo.
@@ -1362,30 +1368,6 @@ def test_symlink_preserved_through_provision_and_merge(tmp_path: Path):
     assert (main / "other.txt").read_text(encoding="utf-8") == "other\n"
 
 
-def test_auto_merge_clean_off_requires_second_approval(tmp_path: Path):
-    """workspace.auto_merge_clean=false: first merge reports ready and
-    applies nothing; the second call (approval) applies."""
-    main = init_repo(tmp_path / "repo", files={"a.txt": "one\n"})
-    settings = _settings(tmp_path)
-    settings.workspace.auto_merge_clean = False
-    executor = ToolExecutor(settings, roots=[main], log_dir=tmp_path / "logs")
-
-    async def scenario():
-        workspace = await executor.enter_isolated_workspace("sess-nomerge")
-        (workspace.repo / "a.txt").write_text("session\n", encoding="utf-8")
-        assert await executor.commit_workspace_turn()
-        first = await executor.merge_back_workspace()
-        assert first.outcome == "ready", first.message
-        assert executor.workspace_mode == "isolated"  # still isolated
-        assert (main / "a.txt").read_text(encoding="utf-8") == "one\n"
-        second = await executor.merge_back_workspace()
-        assert second.outcome == "merged", second.message
-        assert executor.workspace_mode == "shared"
-
-    asyncio.run(scenario())
-    assert (main / "a.txt").read_text(encoding="utf-8") == "session\n"
-
-
 def test_swarm_task_merges_into_session_branch_not_main(tmp_path: Path):
     """Stage 5 composition: a swarm based on the isolated workspace merges
     task work into the session branch; main changes only at merge-back."""
@@ -1478,3 +1460,485 @@ def test_memory_keying_stable_across_toggle(tmp_path: Path):
         assert workspace.project_root == str(canonical_main)
     finally:
         service.close()
+
+
+# ── Automatic main-change monitoring and snapshot edge cases ────────────────
+
+
+def test_workspace_main_update_notice_reports_each_new_main_tree(tmp_path: Path):
+    """Automatic check: one notice per new main tree, throttled between
+    checks, with changed paths/statuses and shortstat."""
+    main = init_repo(tmp_path / "repo", files={"a.txt": "one\n"})
+    settings = _settings(tmp_path)
+    settings.workspace.main_check_interval_seconds = 30.0
+    executor = ToolExecutor(settings, roots=[main], log_dir=tmp_path / "logs")
+
+    async def scenario():
+        await executor.enter_isolated_workspace("sess-watch")
+        # Nothing has changed in main yet: no notice.
+        assert await executor.workspace_main_update(force=True) is None
+        # Main moves. A throttled check waits; a forced check reports it.
+        (main / "b.txt").write_text("new in main\n", encoding="utf-8")
+        assert await executor.workspace_main_update() is None
+        notice = await executor.workspace_main_update(force=True)
+        assert notice is not None
+        assert "Changed in main:" in notice
+        assert "A b.txt" in notice
+        assert "Summary:" in notice and "1 file" in notice
+        assert "cannot read the main checkout" in notice
+        # Same main tree does not notify twice, even when forced.
+        assert await executor.workspace_main_update(force=True) is None
+        # A new main content change notifies again; interval=0 checks every call.
+        settings.workspace.main_check_interval_seconds = 0.0
+        (main / "b.txt").write_text("newer in main\n", encoding="utf-8")
+        second = await executor.workspace_main_update()
+        assert second is not None
+        assert "b.txt" in second
+        await executor.abort_workspace()
+
+    asyncio.run(scenario())
+
+
+def test_workspace_main_update_injects_synthetic_context_message(tmp_path: Path):
+    import io
+
+    from rich.console import Console
+
+    from unboundcode.agent.events import AgentEvents
+
+    main = init_repo(tmp_path / "repo", files={"a.txt": "one\n"})
+    executor = _executor(main, tmp_path)
+
+    class DummyAgent(AgentEvents):
+        def __init__(self, active_executor):
+            self.tool_executor = active_executor
+            self.messages = []
+            self.console = Console(file=io.StringIO())
+
+    async def scenario():
+        await executor.enter_isolated_workspace("sess-inject")
+        agent = DummyAgent(executor)
+        assert await agent._check_workspace_main_changes(force=True) is None
+        (main / "c.txt").write_text("main change\n", encoding="utf-8")
+        notice = await agent._check_workspace_main_changes(force=True)
+        assert notice is not None
+        assert len(agent.messages) == 1
+        message = agent.messages[0]
+        assert message.role == "user"
+        assert message.seq is None  # synthetic, never persisted
+        assert "[SYSTEM] Main checkout update" in (message.content or "")
+        assert "A c.txt" in (message.content or "")
+        await executor.abort_workspace()
+
+    asyncio.run(scenario())
+
+
+def test_after_turn_compaction_hook_does_not_auto_merge():
+    """The before_compaction extraction hook must not commit/merge partial
+    turn work just because compaction fired mid-turn."""
+    from types import SimpleNamespace
+
+    from unboundcode.agent.enhanced_loop import EnhancedAgentLoop
+
+    calls: list[str] = []
+
+    async def auto_merge():
+        calls.append("merge")
+        return None
+
+    loop = SimpleNamespace(
+        tool_executor=SimpleNamespace(auto_merge_workspace_turn=auto_merge),
+        memory_read_only=True,
+        memory_service=None,
+        session_key=None,
+        _announce_workspace_merge=lambda result: None,
+    )
+    asyncio.run(
+        EnhancedAgentLoop._after_turn(
+            loop, "continue", before_compaction=True, count_tokens=False
+        )
+    )
+    assert calls == []
+    asyncio.run(EnhancedAgentLoop._after_turn(loop, "continue"))
+    assert calls == ["merge"]
+
+
+def test_provision_git_repo_staged_rename_drops_old_path(tmp_path: Path):
+    main = init_repo(tmp_path / "repo", files={"old.txt": "old\n"})
+    run_git(main, "mv", "old.txt", "new.txt")
+
+    workspace = _manager(tmp_path).provision(main, "sess-ren")
+
+    assert not (workspace.repo / "old.txt").exists()
+    assert (workspace.repo / "new.txt").read_text(encoding="utf-8") == "old\n"
+
+
+def test_dirty_submodule_does_not_look_deleted_in_main_snapshot(tmp_path: Path):
+    sub = init_repo(tmp_path / "sub", files={"s.txt": "sub content\n"})
+    main = init_repo(tmp_path / "repo", files={"a.txt": "one\n"})
+    run_git(
+        main,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        str(sub),
+        "vendor/sub",
+    )
+    run_git(main, "commit", "-q", "-m", "add submodule")
+    manager = _manager(tmp_path)
+    workspace = manager.provision(main, "sess-dirtysub")
+    (main / "vendor" / "sub" / "s.txt").write_text("dirty sub\n", encoding="utf-8")
+
+    changes = manager.main_changes(workspace)
+
+    assert changes["moved"] is False, changes
+
+
+def test_extractive_summary_ignores_synthetic_workspace_notice():
+    from unboundcode.context_engine.checkpoint import extractive_summary
+    from unboundcode.providers.llm import Message
+
+    messages = [
+        Message(
+            role="user",
+            content="[SYSTEM] Main checkout update: main changed since base.",
+        ),
+        Message(role="user", content="Fix the login bug", seq=1),
+    ]
+
+    summary = extractive_summary(messages)
+
+    assert "Fix the login bug" in summary
+    assert "Main checkout update" not in summary
+
+
+def test_conflict_report_applies_clean_merge_automatically(tmp_path: Path):
+    """A clean merge in the review path applies automatically."""
+    main = init_repo(tmp_path / "repo", files={"a.txt": "base\n"})
+    manager = _manager(tmp_path)
+    workspace = manager.provision(main, "sess-report")
+    (workspace.repo / "a.txt").write_text("session\n", encoding="utf-8")
+    assert manager.commit_turn(workspace, "session edit")
+
+    report = manager.conflict_report(workspace)
+
+    assert "Merged 1 file(s) into main." in report
+    assert (main / "a.txt").read_text(encoding="utf-8") == "session\n"
+    assert workspace.state == "merged"
+
+
+def test_enter_isolated_keeps_dirty_submodule_contents(tmp_path: Path):
+    """Shared->isolated transfer must not delete a dirty submodule dir."""
+    sub = init_repo(tmp_path / "sub", files={"s.txt": "sub content\n"})
+    main = init_repo(tmp_path / "repo", files={"a.txt": "one\n"})
+    run_git(
+        main,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        str(sub),
+        "vendor/sub",
+    )
+    run_git(main, "commit", "-q", "-m", "add submodule")
+    (main / "vendor" / "sub" / "s.txt").write_text(
+        "dirty in main\n", encoding="utf-8"
+    )
+    executor = _executor(main, tmp_path)
+
+    async def scenario():
+        workspace = await executor.enter_isolated_workspace("sess-submove")
+        assert (workspace.repo / "vendor" / "sub" / "s.txt").read_text(
+            encoding="utf-8"
+        ) == "sub content\n"
+        await executor.abort_workspace()
+
+    asyncio.run(scenario())
+
+
+def test_apply_resolution_keeps_conflicted_submodule_pointer(tmp_path: Path):
+    """Approving a gitlink conflict takes the session pointer, not a delete."""
+    sub = init_repo(tmp_path / "sub", files={"s.txt": "sub v1\n"})
+    main = init_repo(tmp_path / "repo", files={"a.txt": "one\n"})
+    run_git(
+        main,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        str(sub),
+        "vendor/sub",
+    )
+    run_git(main, "commit", "-q", "-m", "add submodule")
+    manager = _manager(tmp_path)
+    workspace = manager.provision(main, "sess-subconf")
+
+    (workspace.repo / "vendor" / "sub" / "s.txt").write_text(
+        "sub session\n", encoding="utf-8"
+    )
+    assert manager.commit_turn(workspace, "session sub edit")
+    main_sub = main / "vendor" / "sub"
+    (main_sub / "s.txt").write_text("sub main\n", encoding="utf-8")
+    run_git(main_sub, "add", "-A")
+    run_git(main_sub, "commit", "-q", "-m", "main sub edit")
+    run_git(main, "add", "vendor/sub")
+    run_git(main, "commit", "-q", "-m", "main pointer")
+
+    result = manager.merge_back(workspace)
+    assert result.outcome == "conflict", result.message
+    assert "vendor/sub" in {c.path for c in result.conflicts}
+
+    manager.decide_resolution(workspace, "vendor/sub", "approve")
+    applied = manager.apply_resolution(workspace)
+
+    assert applied.outcome == "merged", applied.message
+    assert (main / "vendor" / "sub" / "s.txt").read_text(
+        encoding="utf-8"
+    ) == "sub session\n"
+    assert "160000" in run_git(main, "ls-files", "-s", "--", "vendor/sub").stdout
+
+
+def test_non_git_merge_refuses_post_snapshot_main_change(tmp_path: Path):
+    """Non-git main: a change after the merge snapshot blocks the apply."""
+    main = tmp_path / "plain"
+    main.mkdir()
+    (main / "a.txt").write_text("base\n", encoding="utf-8")
+    manager = _manager(tmp_path)
+    workspace = manager.provision(main, "sess-plain-race")
+    (workspace.repo / "a.txt").write_text("session\n", encoding="utf-8")
+    assert manager.commit_turn(workspace, "session edit")
+
+    main_now = manager._main_now_commit(workspace)
+    # The user edits main after the snapshot used for merge computation.
+    (main / "a.txt").write_text("user race\n", encoding="utf-8")
+    merged_tree = run_git(
+        workspace.repo, "rev-parse", f"{workspace.branch}^{{tree}}"
+    ).stdout.strip()
+    refused = manager._apply_tree_to_main(
+        workspace, workspace.repo, merged_tree, ["a.txt"], main_now=main_now
+    )
+
+    assert refused is not None and refused.outcome == "refused"
+    assert "a.txt" in refused.message
+    assert (main / "a.txt").read_text(encoding="utf-8") == "user race\n"
+
+
+# ── Final-pass fixes: reattach, git race, stale decisions, conflict parsing ──
+
+
+def test_git_merge_refuses_post_snapshot_main_commit(tmp_path: Path):
+    """Git main: a commit after the merge snapshot blocks the apply.
+
+    A clean committed change is absent from the dirty set; checking only
+    dirty overlap would overwrite that commit's working-tree change.
+    """
+    main = init_repo(tmp_path / "repo", files={"a.txt": "base\n"})
+    manager = _manager(tmp_path)
+    workspace = manager.provision(main, "sess-git-race")
+    (workspace.repo / "a.txt").write_text("session\n", encoding="utf-8")
+    assert manager.commit_turn(workspace, "session edit")
+
+    main_now = manager._main_now_commit(workspace)
+    (main / "a.txt").write_text("main committed race\n", encoding="utf-8")
+    run_git(main, "add", "-A")
+    run_git(main, "commit", "-q", "-m", "main race commit")
+    merged_tree = run_git(
+        workspace.repo, "rev-parse", f"{workspace.branch}^{{tree}}"
+    ).stdout.strip()
+    refused = manager._apply_tree_to_main(
+        workspace, workspace.repo, merged_tree, ["a.txt"], main_now=main_now
+    )
+
+    assert refused is not None and refused.outcome == "refused"
+    assert "a.txt" in refused.message
+    assert (main / "a.txt").read_text(encoding="utf-8") == "main committed race\n"
+
+
+def test_reattach_existing_workspace_skips_shared_transfer(tmp_path: Path):
+    """Resume/reattach must not copy main's dirty tree over session work."""
+    main = init_repo(tmp_path / "repo", files={"a.txt": "one\n"})
+    executor = _executor(main, tmp_path)
+
+    async def scenario():
+        workspace = await executor.enter_isolated_workspace("sess-reattach")
+        (workspace.repo / "a.txt").write_text("session work\n", encoding="utf-8")
+        assert await executor.commit_workspace_turn()
+        branch_head = run_git(
+            workspace.repo, "rev-parse", workspace.branch
+        ).stdout.strip()
+        executor.detach_isolated_workspace()
+        assert executor.workspace_mode == "shared"
+        # Main changes while the session is detached (another session or user).
+        (main / "a.txt").write_text("main moved\n", encoding="utf-8")
+
+        again = await executor.enter_isolated_workspace("sess-reattach")
+
+        assert (again.repo / "a.txt").read_text(encoding="utf-8") == "session work\n"
+        assert (
+            run_git(again.repo, "rev-parse", again.branch).stdout.strip()
+            == branch_head
+        )
+        await executor.abort_workspace()
+
+    asyncio.run(scenario())
+    assert (main / "a.txt").read_text(encoding="utf-8") == "main moved\n"
+
+
+def test_clean_merge_clears_stale_resolution_decisions(tmp_path: Path):
+    """A clean merge ends the conflict round; an old approval must not
+    auto-apply to a later conflict on the same path."""
+    main = init_repo(tmp_path / "repo", files={"a.txt": "base\n"})
+    manager = _manager(tmp_path)
+    workspace = manager.provision(main, "sess-stale-dec")
+    (workspace.repo / "a.txt").write_text("session1\n", encoding="utf-8")
+    assert manager.commit_turn(workspace, "session1")
+    (main / "a.txt").write_text("main1\n", encoding="utf-8")
+    run_git(main, "add", "-A")
+    run_git(main, "commit", "-q", "-m", "main1")
+    assert manager.merge_back(workspace).outcome == "conflict"
+    manager.decide_resolution(workspace, "a.txt", "approve")
+    assert workspace.resolution_decisions == {"a.txt": "approve"}
+
+    # The session adopts main's content, so the next merge ends the round cleanly.
+    (workspace.repo / "a.txt").write_text("main1\n", encoding="utf-8")
+    assert manager.commit_turn(workspace, "adopt main")
+    clean = manager.merge_back(workspace, keep_isolated=True)
+    assert clean.outcome in ("merged", "no_changes"), clean.message
+    assert workspace.resolution_decisions == {}
+    assert workspace.state == "active"
+
+    # A new conflict on the same path must require a fresh decision.
+    (workspace.repo / "a.txt").write_text("session2\n", encoding="utf-8")
+    assert manager.commit_turn(workspace, "session2")
+    (main / "a.txt").write_text("main2\n", encoding="utf-8")
+    run_git(main, "add", "-A")
+    run_git(main, "commit", "-q", "-m", "main2")
+    assert manager.merge_back(workspace).outcome == "conflict"
+    assert workspace.resolution_decisions == {}
+    blocked = manager.apply_resolution(workspace)
+    assert blocked.outcome == "refused"
+    assert "a.txt" in blocked.changed_files
+    assert (main / "a.txt").read_text(encoding="utf-8") == "main2\n"
+
+
+def test_sync_clears_stale_conflict_state_and_decisions(tmp_path: Path):
+    """A successful sync settles the old conflict round."""
+    main = init_repo(
+        tmp_path / "repo", files={"a.txt": "base a\n", "b.txt": "base b\n"}
+    )
+    manager = _manager(tmp_path)
+    workspace = manager.provision(main, "sess-sync-clear")
+    (workspace.repo / "a.txt").write_text("session a\n", encoding="utf-8")
+    assert manager.commit_turn(workspace, "session edit")
+    (main / "a.txt").write_text("main a\n", encoding="utf-8")
+    run_git(main, "add", "-A")
+    run_git(main, "commit", "-q", "-m", "main a")
+    conflict = manager.merge_back(workspace)
+    assert conflict.outcome == "conflict"
+    manager.decide_resolution(workspace, "a.txt", "approve")
+
+    # Main reverts the overlapping path and moves on a non-overlapping one.
+    (main / "a.txt").write_text("base a\n", encoding="utf-8")
+    (main / "b.txt").write_text("main b\n", encoding="utf-8")
+    run_git(main, "add", "-A")
+    run_git(main, "commit", "-q", "-m", "main moves")
+
+    result = manager.sync(workspace)
+
+    assert result.outcome == "merged", result.message
+    assert workspace.state == "active"
+    assert workspace.resolution_decisions == {}
+
+
+def test_parse_merge_conflicts_accepts_sha256_object_ids(tmp_path: Path):
+    """Conflict parsing accepts 64-hex object ids (SHA-256 repositories)."""
+    main = init_repo(tmp_path / "repo", files={"a.txt": "base\n"})
+    manager = _manager(tmp_path)
+    workspace = manager.provision(main, "sess-sha256")
+    main_now = manager._main_now_commit(workspace)
+    lines = [
+        "100644 " + "a" * 64 + " 1\ta.txt",
+        "100644 " + "b" * 64 + " 2\ta.txt",
+        "100644 " + "c" * 64 + " 3\ta.txt",
+    ]
+
+    conflicts = manager._parse_merge_conflicts(
+        workspace.repo, workspace, main_now, lines
+    )
+
+    assert [conflict.path for conflict in conflicts] == ["a.txt"]
+    assert conflicts[0].kind == "content"
+
+
+def test_unparseable_conflicts_refuse_to_apply(tmp_path: Path, monkeypatch):
+    """Return code 1 with no parsed conflicts must never apply anything."""
+    from unboundcode.workspaces.manager import WorkspaceError
+
+    main = init_repo(tmp_path / "repo", files={"a.txt": "base\n"})
+    manager = _manager(tmp_path)
+    workspace = manager.provision(main, "sess-badparse")
+    (workspace.repo / "a.txt").write_text("session\n", encoding="utf-8")
+    assert manager.commit_turn(workspace, "session edit")
+    (main / "a.txt").write_text("main\n", encoding="utf-8")
+    run_git(main, "add", "-A")
+    run_git(main, "commit", "-q", "-m", "main edit")
+    monkeypatch.setattr(
+        manager, "_parse_merge_conflicts", lambda *args, **kwargs: []
+    )
+
+    with pytest.raises(WorkspaceError) as caught:
+        manager.merge_back(workspace)
+
+    assert caught.value.code == "MERGE_FAILED"
+    assert "could not be parsed" in str(caught.value)
+    assert (main / "a.txt").read_text(encoding="utf-8") == "main\n"
+
+
+def test_subagent_and_swarm_keep_canonical_project_key(tmp_path: Path):
+    """Child agents in an isolated workspace keep the canonical main
+    project root for memory and checkpoint identity (plan §8)."""
+    from unboundcode.agent.subagent import SubagentTool
+    from unboundcode.autonomous.swarm import SwarmOrchestrator
+    from unboundcode.runtime import build_agent_runtime
+
+    main = init_repo(tmp_path / "repo", files={"a.txt": "one\n"})
+    executor = _executor(main, tmp_path)
+    tool = SubagentTool(project_path=main)
+
+    async def scenario():
+        workspace = await executor.enter_isolated_workspace("sess-canon")
+        expected = Path(workspace.project_root)
+        tool._project_path_provider = lambda: executor.working
+        tool._workspace_mode_provider = lambda: executor.workspace_mode
+        tool._canonical_project_provider = lambda: expected
+
+        assert Path(tool._resolve_canonical_project()) == expected
+        runtime = build_agent_runtime(
+            project_path=tool._resolve_canonical_project(),
+            worktree_path=tool._resolve_project_path(),
+            enable_memory=False,
+            persist_sessions=False,
+            settings=_settings(tmp_path),
+        )
+        assert runtime.canonical_project_path == expected
+        assert runtime.project_path == workspace.repo.resolve()
+
+        child_executor = ToolExecutor(
+            _settings(tmp_path), roots=[workspace.repo], log_dir=tmp_path / "logs"
+        )
+        child_executor.project_root = str(expected)
+        assert child_executor._project_root_path() == expected
+
+        orchestrator = SwarmOrchestrator(
+            project_path=workspace.repo,
+            canonical_project_path=expected,
+            settings=_settings(tmp_path),
+        )
+        assert orchestrator.canonical_project_path == expected
+        await executor.abort_workspace()
+
+    asyncio.run(scenario())

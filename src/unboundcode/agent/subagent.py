@@ -111,6 +111,9 @@ class SubagentTool(Tool):
         # shared checkout.
         self._project_path_provider: Any = None
         self._workspace_mode_provider: Any = None
+        # Canonical main project root (memory/checkpoint namespace), separate
+        # from the live working root when the parent is in a hidden workspace.
+        self._canonical_project_provider: Any = None
 
     def _resolve_project_path(self) -> Any:
         if self._project_path_provider is not None:
@@ -129,6 +132,16 @@ class SubagentTool(Tool):
             except Exception:  # noqa: BLE001
                 return None
         return None
+
+    def _resolve_canonical_project(self) -> Any:
+        if self._canonical_project_provider is not None:
+            try:
+                resolved = self._canonical_project_provider()
+            except Exception:  # noqa: BLE001 - fall back to the live root
+                resolved = None
+            if resolved:
+                return resolved
+        return self._resolve_project_path()
 
     def configure_parent(
         self,
@@ -284,15 +297,17 @@ class SubagentTool(Tool):
                 child_policy.allowed_domains = list(parent_policy.allowed_domains)
             else:
                 child_policy = SandboxPolicy.from_settings(settings)
+            live_project = self._resolve_project_path()
+            gate_project = live_project or getattr(self, "_project_path", None)
             child_gate = PermissionGate(
                 child_caps,
                 PolicyEngine(
                     capabilities=child_caps,
                     policy=child_policy,
-                    base_path=getattr(self, "_project_path", None),
+                    base_path=gate_project,
                 ),
                 settings=settings,
-                project_path=getattr(self, "_project_path", None),
+                project_path=gate_project,
             )
             child_gate.audit_log = getattr(self._parent_gate, "audit_log", None)
 
@@ -321,11 +336,16 @@ class SubagentTool(Tool):
             # Create subagent with specialized prompt. The project path is
             # resolved at spawn time so isolated parents pass their hidden
             # workspace root (plan §8), not the construction-time checkout.
+            canonical_project = self._resolve_canonical_project()
             subagent = AgentLoop(
                 provider=provider,
                 tools=tools,
                 max_iterations=config.max_iterations,
-                project_path=self._resolve_project_path(),
+                # Keep the canonical main root for memory/checkpoint identity
+                # while the child works in the inherited live root (a hidden
+                # workspace repo when the parent is isolated).
+                project_path=canonical_project or live_project,
+                worktree_path=live_project,
                 system_prompt=config.system_prompt + "\n\n{context_additions}",
                 enable_memory=True,
                 memory_read_only=True,  # Plan 10.6.6: retrieve memory, never write it
@@ -449,6 +469,7 @@ def configure_subagent_tools(
     role_models: Any | None = None,
     project_path_provider: Any | None = None,
     workspace_mode_provider: Any | None = None,
+    canonical_project_provider: Any | None = None,
 ) -> None:
     """Attach parent security context to every SubagentTool in a list."""
     for tool in tools:
@@ -466,3 +487,5 @@ def configure_subagent_tools(
                 tool._project_path_provider = project_path_provider
             if workspace_mode_provider is not None:
                 tool._workspace_mode_provider = workspace_mode_provider
+            if canonical_project_provider is not None:
+                tool._canonical_project_provider = canonical_project_provider

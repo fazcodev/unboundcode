@@ -15,6 +15,7 @@ import logging
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,32 @@ def restrict_to_owner(path: Path | str) -> None:
         path.chmod(OWNER_ONLY_MODE)
 
 
+def replace_file(
+    source: Path | str,
+    target: Path | str,
+    *,
+    attempts: int = 50,
+    delay: float = 0.02,
+) -> None:
+    """Replace *target* with *source* atomically, retrying Windows sharing locks.
+
+    On Windows ``os.replace`` fails with PermissionError while another process
+    has the target open for reading. Readers here open files only briefly, so
+    a short bounded retry succeeds without giving up atomicity.
+    """
+
+    source_path = Path(source)
+    target_path = Path(target)
+    for attempt in range(max(1, int(attempts))):
+        try:
+            os.replace(source_path, target_path)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt + 1 >= max(1, int(attempts)):
+                raise
+            time.sleep(delay)
+
+
 def write_secret_file(path: Path | str, data: str | bytes) -> None:
     """Atomically write *data* to *path* with owner-only permissions (C3).
 
@@ -63,7 +90,7 @@ def write_secret_file(path: Path | str, data: str | bytes) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         restrict_to_owner(temporary)
-        os.replace(temporary, target)
+        replace_file(temporary, target)
         restrict_to_owner(target)
     except BaseException:
         try:

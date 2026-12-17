@@ -20,11 +20,16 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
 
-from unboundcode.auth.file_security import restrict_dir_to_owner, restrict_to_owner
+from unboundcode.auth.file_security import (
+    replace_file,
+    restrict_dir_to_owner,
+    restrict_to_owner,
+)
 from unboundcode.messaging import (
     PAIR_ALPHABET,
     IncomingMessage,
@@ -41,6 +46,8 @@ logger = logging.getLogger(__name__)
 
 ATTACH_CODE_TTL_SECONDS = 10 * 60
 ATTACH_PROFILES = ("developer", "full")
+HOST_POLL_BACKOFF_BASE_SECONDS = 2.0
+HOST_POLL_BACKOFF_MAX_SECONDS = 30.0
 
 
 def _attach_path() -> Path:
@@ -108,25 +115,13 @@ def _host_alive(record: dict[str, Any]) -> bool:
 
 
 def _pid_alive(pid: int) -> bool:
+    """Cross-platform PID check reused from the checkout lock (Windows-safe)."""
+
     if pid <= 0:
         return False
-    if pid == os.getpid():
-        return True
-    if os.name == "nt":  # pragma: no cover - exercised on Windows hosts
-        import ctypes
+    from unboundcode.worktrees.lock import pid_alive
 
-        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
-        if not handle:
-            return False
-        ctypes.windll.kernel32.CloseHandle(handle)
-        return True
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    return pid_alive(pid)
 
 
 def is_private_chat(platform: Platform, chat_id: str, sender_id: str) -> bool:
@@ -139,6 +134,70 @@ def is_private_chat(platform: Platform, chat_id: str, sender_id: str) -> bool:
     if platform is Platform.WHATSAPP:
         return chat_id.endswith("@c.us") and sender_id == chat_id
     return False
+
+
+async def _recover_webhook_conflict(adapter: Any, error: Any) -> None:
+    """Clear a stale Telegram webhook after getUpdates reports a 409 conflict."""
+
+    if "webhook" not in str(error or "").lower():
+        return
+    delete_webhook = getattr(adapter, "delete_webhook", None)
+    if not callable(delete_webhook):
+        return
+    try:
+        await delete_webhook()
+    except Exception:  # noqa: BLE001 - polling retries with backoff
+        logger.warning("could not clear stale webhook during polling")
+
+
+def _polling_transport_available(messenger: Any, platform: Platform) -> bool:
+    """Whether this platform's selected transport supports polling (N26)."""
+
+    get_transport = getattr(messenger, "get_transport", None)
+    if not callable(get_transport):
+        return True
+    try:
+        return get_transport(platform) != "webhook"
+    except Exception:  # noqa: BLE001 - a fake messenger has no transport policy
+        return True
+
+
+def _callback_incoming(
+    platform: Platform, callback: dict[str, Any]
+) -> IncomingMessage | None:
+    """Turn a Telegram callback_query into a routable message."""
+
+    data = str(callback.get("data") or "")
+    callback_message = callback.get("message") or {}
+    chat = callback_message.get("chat") or {}
+    chat_id = str(chat.get("id") or "")
+    sender = callback.get("from") or {}
+    if not data or not chat_id:
+        return None
+    # R7/N40: callback_query has no date at the top level, but its button
+    # message normally carries one. Use that date so route()'s pre-attach
+    # guard can reject an old button press; a payload with neither date still
+    # falls back to 0 ("no date"), never now().
+    try:
+        stamp = float(
+            callback_message.get("date") or callback.get("date") or 0
+        )
+    except (TypeError, ValueError):
+        stamp = 0.0
+    return IncomingMessage(
+        platform=platform,
+        chat_id=chat_id,
+        sender_id=str(sender.get("id") or ""),
+        sender_name=str(sender.get("first_name") or ""),
+        text=data,
+        timestamp=stamp,
+        raw=callback,
+        # N38: a callback query id is not a message id. Default-chat replies
+        # quote this value, so use the button message's id (or none), like
+        # TelegramAdapter._handle_callback does.
+        message_id=str(callback_message.get("message_id") or ""),
+        chat_type=str(chat.get("type") or ""),
+    )
 
 
 class AttachmentStore:
@@ -228,7 +287,7 @@ class AttachmentStore:
         )
         temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")
         restrict_to_owner(temporary)
-        os.replace(temporary, self.path)
+        replace_file(temporary, self.path)
 
     # ── Inter-process lock (audit finding 10) ─────────────────────────
 
@@ -248,6 +307,7 @@ class AttachmentStore:
 
         lock_path = self._lock_path()
         lock_path.parent.mkdir(parents=True, exist_ok=True)
+        restrict_dir_to_owner(lock_path.parent)
         descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             if not worker_lock._try_os_lock(descriptor):  # noqa: SLF001
@@ -382,30 +442,62 @@ class AttachmentStore:
         return self._read()["attachments"].get(self._key(platform, chat_id))
 
     def for_session(self, session_key: str) -> list[dict[str, Any]]:
-        try:
-            attachments = self._read()["attachments"]
-        except (OSError, ValueError):
-            # A listing may show nothing; it must not crash or unlock anything.
-            return []
+        # Callers (the session browser and CLI) catch read errors and show
+        # them; silently returning [] made a corrupt store look like "no
+        # attachments" from `/attachments`.
+        attachments = self._read()["attachments"]
         return [
             record
             for record in attachments.values()
             if str(record.get("session_key")) == str(session_key)
         ]
 
-    def touch(self, platform: Platform, chat_id: str) -> None:
+    def touch(
+        self,
+        platform: Platform,
+        chat_id: str,
+        *,
+        expected_created_at: float | None = None,
+    ) -> None:
         def _mutate(data: dict[str, Any]) -> None:
             record = data["attachments"].get(self._key(platform, chat_id))
-            if record is not None:
-                record["last_active"] = time.time()
+            if record is None:
+                return
+            if expected_created_at is not None and float(
+                record.get("created_at") or 0
+            ) != float(expected_created_at):
+                return
+            record["last_active"] = time.time()
 
         self._locked_update(_mutate)
 
-    def detach(self, platform: Platform, chat_id: str) -> None:
-        def _mutate(data: dict[str, Any]) -> None:
-            data["attachments"].pop(self._key(platform, chat_id), None)
+    def detach(
+        self,
+        platform: Platform,
+        chat_id: str,
+        *,
+        expected_created_at: float | None = None,
+    ) -> bool:
+        """Remove an attachment, optionally only while it is still this record.
 
-        self._locked_update(_mutate)
+        N42: checking ownership and then removing in a separate store call
+        could delete a newer attachment that replaced this one in between.
+        The compare and remove now share one locked update.
+        """
+
+        def _mutate(data: dict[str, Any]) -> bool:
+            key = self._key(platform, chat_id)
+            record = data["attachments"].get(key)
+            if record is None:
+                return False
+            if expected_created_at is not None and float(
+                record.get("created_at") or 0
+            ) != float(expected_created_at):
+                return False
+            data["attachments"].pop(key, None)
+            return True
+
+        return bool(self._locked_update(_mutate))
 
     def expiry_reason(
         self, record: dict[str, Any], *, now: float | None = None
@@ -484,6 +576,11 @@ class PollingLock:
                     "Send /detach in the attached chat, or close that "
                     "terminal, to free it."
                 )
+            elif kind == "attach-handshake":
+                remedy = (
+                    "Another terminal is waiting for an attach code; close "
+                    "that terminal or wait for the code to expire."
+                )
             elif kind in ("daemon", "web"):
                 remedy = (
                     "Stop the daemon (`unboundcode agent stop`) or close the "
@@ -499,6 +596,33 @@ class PollingLock:
         except OSError as error:
             return False, f"could not take the polling lock: {error}"
         return True, ""
+
+    def mark_owner(self, owner: str) -> None:
+        """Rename the live owner record without releasing the OS lock (N16).
+
+        A handshake takes the lock as ``attach-handshake``. Once the host
+        starts, later refusals must name it as an attachment so the remedy is
+        `/detach` rather than "wait for the code to expire".
+        """
+
+        self.owner = owner
+        from unboundcode.service import worker_lock
+
+        key = str(self.path.resolve())
+        descriptor = worker_lock._HELD.get(key)  # noqa: SLF001
+        if descriptor is None:
+            return
+        body = worker_lock._read(self.path) or {}  # noqa: SLF001
+        body["owner"] = owner
+        try:
+            os.ftruncate(descriptor, 0)
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            os.write(
+                descriptor,
+                json.dumps(body, sort_keys=True).encode("utf-8"),
+            )
+        except OSError:
+            logger.warning("could not update polling lock owner record")
 
     def release(self) -> None:
         # Releasing never frees a lock another process owns; the helper only
@@ -549,6 +673,12 @@ def _approval_digest(tool_name: str, arguments: dict[str, Any]) -> str | None:
     parts: list[str] = []
     if path:
         parts.append(path)
+    # N33: file_move uses source/destination; paths are safe selectors like
+    # `path`, so protected moves stay reviewable from a chat digest.
+    for key in ("source", "destination"):
+        value = args.get(key)
+        if isinstance(value, str) and value and value != path:
+            parts.append(f"{key}={value}")
     for key in ("operation", "op", "action", "scope"):
         value = args.get(key)
         if isinstance(value, str) and value:
@@ -583,18 +713,26 @@ class ApprovalBroker:
         self.host = host
         self._pending: dict[str, concurrent.futures.Future[bool]] = {}
         self._closed = False
+        # N6: request() runs in a worker thread while close()/resolve() run on
+        # the event loop. Without a lock a request could register after close
+        # drained the map and then wait the full approval timeout.
+        self._lock = threading.Lock()
 
     def close(self) -> None:
         """Deny outstanding questions so a detached turn's worker can unwind."""
 
-        self._closed = True
-        for future in list(self._pending.values()):
+        with self._lock:
+            self._closed = True
+            pending = list(self._pending.values())
+            self._pending.clear()
+        for future in pending:
             if not future.done():
                 future.set_result(False)
 
     def request(self, tool_name: str, arguments: dict[str, Any], reason: str) -> str:
-        if self._closed:
-            return "n"
+        with self._lock:
+            if self._closed:
+                return "n"
         # Audit finding 7: never put raw tool arguments in the chat. For
         # file_write the arguments *are* the file content; sending them to a
         # third-party cloud leaks the working tree to the phone. Send a
@@ -613,19 +751,32 @@ class ApprovalBroker:
             except RuntimeError:
                 pass
             return "n"
-        code = secrets.token_hex(2)
-        future: concurrent.futures.Future[bool] = concurrent.futures.Future()
-        self._pending[code.lower()] = future
+        with self._lock:
+            if self._closed:
+                return "n"
+            code = secrets.token_hex(2)
+            while code.lower() in self._pending:
+                code = secrets.token_hex(2)
+            future: concurrent.futures.Future[bool] = concurrent.futures.Future()
+            self._pending[code.lower()] = future
         text = (
             f"Approve `{tool_name}`?\n`{detail}`\n"
             f"Reply YES {code} or NO {code}"
         )
         try:
-            asyncio.run_coroutine_threadsafe(self.host.send(text), self.host.loop)
-        except RuntimeError:
-            # The terminal is shutting down; count it as NO instead of failing
-            # the tool call with an unexpected exception.
-            self._pending.pop(code.lower(), None)
+            sent_future = asyncio.run_coroutine_threadsafe(
+                self.host.send(text), self.host.loop
+            )
+            # N36: wait for the prompt send. If it failed, do not sit on the full
+            # approval timeout with a question the user never received.
+            sent = sent_future.result(timeout=30)
+        except Exception:  # noqa: BLE001 - loop closed or send timed out
+            sent = False
+        if sent is False:
+            # The prompt never reached the chat; count it as NO instead of
+            # failing the tool call or waiting for an answer that cannot come.
+            with self._lock:
+                self._pending.pop(code.lower(), None)
             return "n"
         try:
             answer = future.result(timeout=self.host.store.approval_seconds)
@@ -635,14 +786,16 @@ class ApprovalBroker:
         ):
             answer = False
         finally:
-            self._pending.pop(code.lower(), None)
+            with self._lock:
+                self._pending.pop(code.lower(), None)
         return "y" if answer else "n"
 
     def resolve(self, text: str) -> bool:
         parts = text.strip().split()
         if len(parts) != 2 or parts[0].upper() not in ("YES", "NO"):
             return False
-        future = self._pending.get(parts[1].lower())
+        with self._lock:
+            future = self._pending.get(parts[1].lower())
         if future is None:
             return False
         if not future.done():
@@ -678,6 +831,7 @@ class AttachmentHost:
         store: AttachmentStore | None = None,
         messenger: Any | None = None,
         offset: int = 0,
+        lock: PollingLock | None = None,
     ):
         self.agent = agent
         self.record = dict(record)
@@ -695,9 +849,17 @@ class AttachmentHost:
         self._queue: asyncio.Queue[str] = asyncio.Queue(maxsize=8)
         self._stop = asyncio.Event()
         self._running = False
-        self._lock = PollingLock(self.platform)
+        # Set once detach has announced itself (or a replacement stopped this
+        # host). A turn that finishes during the detach wait may still send its
+        # answer before the detach notice; later sends are suppressed.
+        self._detach_announced = False
+        # N16: when the CLI handshake already holds the lock, share that
+        # object so owner/release are the same lock, not a second wrapper.
+        self._lock = lock if lock is not None else PollingLock(self.platform)
+        self._poll_identity = ""
         self._offset = max(0, int(offset))
         self._tasks: list[asyncio.Task[Any]] = []
+        self._poll_task: asyncio.Task[Any] | None = None
         self._turn_task: asyncio.Task[Any] | None = None
         self._adapter: Any | None = None
         self._capabilities = self._capabilities_for_profile()
@@ -705,6 +867,8 @@ class AttachmentHost:
         # chat just saw, never against another chat's list.
         self._provider_pending: list[str] = []
         self._model_pending: list[tuple[str, str]] = []
+        # N35: default-chat replies for other chats run as background tasks.
+        self._default_tasks: set[asyncio.Task[Any]] = set()
 
     def _capabilities_for_profile(self) -> frozenset[Any]:
         capability_set = getattr(self.agent, "capability_set", None)
@@ -725,6 +889,11 @@ class AttachmentHost:
         adapter = self.messenger.adapters.get(self.platform)
         if adapter is None or not adapter.is_configured():
             raise RuntimeError(f"{self.platform.value} is not configured")
+        if not _polling_transport_available(self.messenger, self.platform):
+            raise RuntimeError(
+                f"{self.platform.value} uses a webhook transport; "
+                "attachments need polling"
+            )
         if not (
             hasattr(adapter, "get_updates")
             or hasattr(adapter, "receive_notification")
@@ -738,6 +907,10 @@ class AttachmentHost:
             if not acquired:
                 raise RuntimeError(reason)
         self._adapter = adapter
+        self._poll_identity = getattr(adapter, "poll_identity", lambda: "")()
+        if lock_held:
+            # N16: a handshake lock becomes an attachment lock now.
+            self._lock.mark_owner("attachment")
         try:
             if not lock_held:
                 await self._drain(adapter)
@@ -749,6 +922,7 @@ class AttachmentHost:
             asyncio.create_task(self._turn_loop()),
             asyncio.create_task(self._expiry_loop()),
         ]
+        self._poll_task = self._tasks[0]
         self._turn_task = self._tasks[1]
 
     async def _drain(self, adapter: Any) -> None:
@@ -756,33 +930,67 @@ class AttachmentHost:
 
         if hasattr(adapter, "get_updates"):
             for _ in range(20):
-                updates = await adapter.get_updates(offset=self._offset, timeout=0)
+                updates = await adapter.get_updates(
+                    offset=self._offset, timeout=0
+                )
+                api_error = str(
+                    getattr(adapter, "_last_api_error", "") or ""
+                )
                 if not updates:
+                    if api_error:
+                        await _recover_webhook_conflict(adapter, api_error)
+                        raise RuntimeError(api_error)
                     break
                 self._offset = max(
                     int(update.get("update_id") or 0) for update in updates
                 ) + 1
             # R2: the drain consumed updates; persist so they are not replayed.
-            save_poll_watermark(self.platform, self._offset)
+            save_poll_watermark(
+                self.platform, self._offset, identity=self._poll_identity
+            )
         elif hasattr(adapter, "receive_notification"):
             for _ in range(20):
                 notification = await adapter.receive_notification()
                 if not notification:
+                    api_error = str(
+                        getattr(adapter, "_last_api_error", "") or ""
+                    )
+                    if api_error:
+                        raise RuntimeError(api_error)
                     break
                 receipt = notification.get("receiptId")
-                if receipt:
-                    await adapter.delete_notification(receipt)
-                    save_poll_watermark(self.platform, int(receipt))
+                if receipt is None or receipt == "":
+                    break
+                deleted = await adapter.delete_notification(receipt)
+                if deleted is False:
+                    raise RuntimeError(
+                        str(
+                            getattr(adapter, "_last_api_error", "")
+                            or "deleteNotification failed"
+                        )
+                    )
+                save_poll_watermark(
+                    self.platform, int(receipt), identity=self._poll_identity
+                )
 
     async def _poll(self, adapter: Any) -> None:
+        watermark = load_poll_watermark(
+            self.platform, identity=self._poll_identity
+        )
+        consecutive_errors = 0
         while not self._stop.is_set():
             try:
                 if hasattr(adapter, "get_updates"):
                     updates = await adapter.get_updates(offset=self._offset, timeout=25)
+                    api_error = str(getattr(adapter, "_last_api_error", "") or "")
+                    if not updates and api_error:
+                        # N30: a real Telegram API error returns [] at once, so
+                        # without this check the attached poller hot-loops.
+                        await _recover_webhook_conflict(adapter, api_error)
+                        raise RuntimeError(api_error)
+                    consecutive_errors = 0
                     for update in updates:
-                        self._offset = max(
-                            self._offset, int(update.get("update_id") or 0) + 1
-                        )
+                        update_id = int(update.get("update_id") or 0)
                         # Audit finding 15: handle_webhook returns None for
                         # callback_query updates, so button presses used to
                         # vanish on the attached path. Route them like the
@@ -799,35 +1007,89 @@ class AttachmentHost:
                                 pass
                             message = self._callback_message(callback)
                             if message is not None:
-                                await self.route(message)
-                            continue
-                        message = await adapter.handle_webhook(update)
-                        if message is not None:
-                            await self.route(message)
-                    # R2: persist after each batch so the daemon resumes where
-                    # this host stopped instead of replaying consumed updates.
-                    if updates:
-                        save_poll_watermark(self.platform, self._offset)
+                                await self._deliver_message(message)
+                        else:
+                            message = await adapter.handle_webhook(update)
+                            if message is not None:
+                                await self._deliver_message(message)
+                        # N7: advance only after the update was handled. A
+                        # parse/route failure leaves it unacknowledged so the
+                        # next poll retries instead of silently losing it.
+                        self._offset = max(self._offset, update_id + 1)
+                        save_poll_watermark(
+                            self.platform,
+                            self._offset,
+                            identity=self._poll_identity,
+                        )
                 elif hasattr(adapter, "receive_notification"):
                     notification = await adapter.receive_notification()
-                    if notification:
-                        receipt = notification.get("receiptId")
-                        message = await adapter.handle_webhook(notification)
-                        if receipt:
-                            await adapter.delete_notification(receipt)
-                            # R2: receipt ids are monotonic per instance.
-                            save_poll_watermark(self.platform, int(receipt))
-                        if message is not None:
-                            await self.route(message)
-                    else:
+                    if not notification:
+                        api_error = str(
+                            getattr(adapter, "_last_api_error", "") or ""
+                        )
+                        if api_error:
+                            # N49: an empty result with an API error is a
+                            # failure, not an idle poll.
+                            raise RuntimeError(api_error)
+                        consecutive_errors = 0
                         await asyncio.sleep(2.0)
+                        continue
+                    consecutive_errors = 0
+                    receipt = notification.get("receiptId")
+                    try:
+                        receipt_int = int(receipt) if receipt is not None else 0
+                    except (TypeError, ValueError):
+                        receipt_int = 0
+                    # N2: skip receipts already accepted before a restart.
+                    if receipt_int and receipt_int <= watermark:
+                        deleted = await adapter.delete_notification(receipt)
+                        if deleted is False:
+                            raise RuntimeError(
+                                str(
+                                    getattr(adapter, "_last_api_error", "")
+                                    or "deleteNotification failed"
+                                )
+                            )
+                        continue
+                    message = await adapter.handle_webhook(notification)
+                    if receipt:
+                        deleted = await adapter.delete_notification(receipt)
+                        if deleted is False:
+                            raise RuntimeError(
+                                str(
+                                    getattr(adapter, "_last_api_error", "")
+                                    or "deleteNotification failed"
+                                )
+                            )
+                        if receipt_int:
+                            watermark = max(watermark, receipt_int)
+                            # R2: receipt ids are monotonic per instance.
+                            save_poll_watermark(
+                                self.platform,
+                                watermark,
+                                identity=self._poll_identity,
+                            )
+                    if message is not None:
+                        await self._deliver_message(message)
                 else:
                     break
             except asyncio.CancelledError:
                 break
             except Exception as error:  # noqa: BLE001 - polling stays alive
-                logger.warning("attachment polling error: %s", type(error).__name__)
-                await asyncio.sleep(2.0)
+                consecutive_errors += 1
+                safe_error = type(error).__name__
+                safe_method = getattr(adapter, "_safe_error", None)
+                if callable(safe_method):
+                    try:
+                        safe_error = str(safe_method(error))
+                    except Exception:  # noqa: BLE001 - logging must not fail
+                        safe_error = type(error).__name__
+                logger.warning("attachment polling error: %s", safe_error)
+                delay = min(
+                    HOST_POLL_BACKOFF_BASE_SECONDS ** consecutive_errors,
+                    HOST_POLL_BACKOFF_MAX_SECONDS,
+                )
+                await asyncio.sleep(delay)
 
     def _callback_message(self, callback: dict[str, Any]) -> IncomingMessage | None:
         """Turn a Telegram callback_query into a routable message (finding 15).
@@ -838,34 +1100,24 @@ class AttachmentHost:
         from another chat is dropped silently.
         """
 
-        data = str(callback.get("data") or "")
-        chat = (callback.get("message") or {}).get("chat") or {}
-        chat_id = str(chat.get("id") or "")
-        sender = callback.get("from") or {}
-        if not data or not chat_id:
-            return None
-        # R7: Telegram callback_query objects carry no date. Timestamp 0 makes
-        # route()'s pre-attach guard skip (same as the WhatsApp parser, which
-        # also yields no date); the chat/sender guards still apply. Defaulting
-        # to now() would let a stale button press bypass that guard.
-        try:
-            stamp = float(callback.get("date") or 0)
-        except (TypeError, ValueError):
-            stamp = 0.0
-        return IncomingMessage(
-            platform=self.platform,
-            chat_id=chat_id,
-            sender_id=str(sender.get("id") or ""),
-            sender_name=str(sender.get("first_name") or ""),
-            text=data,
-            timestamp=stamp,
-            raw=callback,
-            message_id=str(callback.get("id") or ""),
-        )
+        return _callback_incoming(self.platform, callback)
 
     async def _expiry_loop(self) -> None:
         while not self._stop.is_set():
             await asyncio.sleep(30)
+            # N17: another platform can replace this session's attachment
+            # (consume_code removes the old record). Without this check the
+            # old host keeps polling and holds its platform lock until idle.
+            try:
+                current = self.store.get(self.platform, self.chat_id)
+            except Exception:  # noqa: BLE001 - a broken store ends the attachment
+                await self.detach("store_error")
+                break
+            if current is None or float(current.get("created_at") or 0) != float(
+                self.record.get("created_at") or 0
+            ):
+                await self.detach("replaced")
+                break
             try:
                 reason = self.store.expiry_reason(self.record)
             except Exception:  # noqa: BLE001 - a broken store ends the attachment
@@ -893,8 +1145,26 @@ class AttachmentHost:
         replaced = current is not None and not owned
         if owned:
             try:
-                self.store.detach(self.platform, self.chat_id)
+                self.store.detach(
+                    self.platform,
+                    self.chat_id,
+                    expected_created_at=self.record.get("created_at"),
+                )
             except Exception:  # noqa: BLE001 - still release and cancel below
+                pass
+        # N27: stop the polling task before releasing the lock. Otherwise a
+        # detach started outside _poll (expiry loop or terminal command) can
+        # still consume and delete a message after a new host owns the lock.
+        poll_task = self._poll_task
+        if (
+            poll_task is not None
+            and poll_task is not asyncio.current_task()
+            and not poll_task.done()
+        ):
+            poll_task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(poll_task), timeout=2.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
                 pass
         # Plan D1: let a turn in progress finish before the terminal gives up
         # the chat. A local turn can hold the lock for longer; cap the wait.
@@ -921,6 +1191,9 @@ class AttachmentHost:
                         pass
                 except asyncio.CancelledError:
                     pass
+        # The wait/cancel window is over. From here on, a late turn reply must
+        # not land after the detach notice.
+        self._detach_announced = True
         # Release only after the wait, so a new host cannot start polling while
         # this host still has a remote turn in flight. A newer same-platform
         # record owns the lock instead.
@@ -970,6 +1243,42 @@ class AttachmentHost:
 
     # ── Routing ───────────────────────────────────────────────────────
 
+    def _owns_message(self, message: IncomingMessage) -> bool:
+        return (
+            str(message.chat_id) == self.chat_id
+            and str(message.sender_id) == str(self.record.get("sender_id") or "")
+        )
+
+    async def _deliver_message(self, message: IncomingMessage) -> None:
+        """Route the attached chat privately; hand other chats to default (N35).
+
+        The host holds the platform's polling lock, so no other poller can
+        receive updates for other paired chats. Advancing the offset or
+        deleting the receipt drops them permanently unless they are handled
+        here, exactly as the handshake does for skipped messages. The
+        default path checks registration and attachment ownership itself, so
+        the attached session is still unreachable from another chat.
+        """
+
+        if self._owns_message(message):
+            await self.route(message)
+            return
+        process = getattr(self.messenger, "process_and_reply", None)
+        if not callable(process):
+            return
+
+        async def _run() -> None:
+            try:
+                await process(message)
+            except Exception as error:  # noqa: BLE001 - never break polling
+                logger.warning(
+                    "default chat message failed: %s", type(error).__name__
+                )
+
+        task = asyncio.create_task(_run())
+        self._default_tasks.add(task)
+        task.add_done_callback(self._default_tasks.discard)
+
     async def route(self, message: IncomingMessage) -> None:
         """Drop anything that is not the attached private chat, silently."""
 
@@ -999,6 +1308,7 @@ class AttachmentHost:
             # a newer host on this platform owns the polling lock, but an old
             # host on another platform must still release its own lock.
             self._stop.set()
+            self._detach_announced = True
             self.broker.close()
             if current is None or str(current.get("platform")) != self.platform.value:
                 self._lock.release()
@@ -1012,7 +1322,11 @@ class AttachmentHost:
             await self.detach(reason)
             return
         self.record["last_active"] = time.time()
-        self.store.touch(self.platform, self.chat_id)
+        self.store.touch(
+            self.platform,
+            self.chat_id,
+            expected_created_at=self.record.get("created_at"),
+        )
 
         approval = re.fullmatch(r"(?i)(yes|no)\s+([0-9a-f]{4})", text)
         if approval:
@@ -1057,10 +1371,22 @@ class AttachmentHost:
                 "Busy and the queue is full; send that again when it finishes."
             )
             return
-        if getattr(
-            getattr(self.agent, "_turn_lock", None), "locked", lambda: False
-        )():
+        if self._turn_busy():
             await self.send("Queued; waiting for the current turn.")
+
+    def _turn_busy(self) -> bool:
+        """True while a local or remote turn holds the session."""
+
+        if self._running:
+            return True
+        turn_lock = getattr(self.agent, "_turn_lock", None)
+        locked = getattr(turn_lock, "locked", None)
+        if callable(locked):
+            try:
+                return bool(locked())
+            except Exception:  # noqa: BLE001 - unknown lock state is busy
+                return True
+        return False
 
     async def _provider_command(self, text: str) -> None:
         """List providers, switch one, then list its models in this chat."""
@@ -1072,13 +1398,17 @@ class AttachmentHost:
             switch_provider,
         )
 
-        if self._running:
+        if self._turn_busy():
             await self.send("Wait for the current turn to finish, then send /provider.")
             return
         args = text.split()[1:]
         names = provider_names()
         if not args:
             self._provider_pending = names
+            # N9: a provider list is not a model list; clear any stale model
+            # picks from the previous provider so `/models 1` cannot switch
+            # back to the old provider.
+            self._model_pending = []
             current = current_choice(self.agent)[0]
             lines = ["🌐 *Providers*\n"]
             for index, name in enumerate(names, 1):
@@ -1160,7 +1490,7 @@ class AttachmentHost:
             provider_label,
         )
 
-        if self._running:
+        if self._turn_busy():
             await self.send("Wait for the current turn to finish, then send /models.")
             return
         provider, current = current_choice(self.agent)
@@ -1181,9 +1511,12 @@ class AttachmentHost:
         if value.lower() in {"reset", "default"}:
             model = default_model_for(provider)
         elif value.isdigit():
-            pending = self._model_pending or [
-                (provider, model) for model in models
-            ]
+            # N9: only use a numbered list that belongs to the current
+            # provider; a stale list from another provider must not switch
+            # the session back behind the user's back.
+            pending = [
+                entry for entry in self._model_pending if entry[0] == provider
+            ] or [(provider, model) for model in models]
             index = int(value)
             if not 1 <= index <= len(pending):
                 await self.send(f"Choose a number from 1 to {len(pending)}.")
@@ -1258,6 +1591,7 @@ class AttachmentHost:
             from unboundcode.session_models import persist_session_choice
 
             if not persist_session_choice(self.agent):
+
                 # No session file yet: record against the session key directly
                 # if a store is reachable from the agent.
                 store = getattr(self.agent, "session_store", None)
@@ -1273,6 +1607,19 @@ class AttachmentHost:
                     )
         except Exception:  # noqa: BLE001 - the live switch already succeeded
             logger.warning("could not persist session model choice")
+        # N8: `_repoint_dependents` pauses smart routing for this agent. The
+        # chat is told, but the terminal must know too instead of silently
+        # losing auto-routing after a phone pick.
+        console = getattr(self.agent, "console", None)
+        printer = getattr(console, "print", None)
+        if callable(printer):
+            try:
+                printer(
+                    f"[dim]Chat set model to {provider}/{model}; "
+                    "auto-routing paused for this session.[/dim]"
+                )
+            except Exception:  # noqa: BLE001 - a console failure never breaks the pick
+                pass
 
     def _status_text(self) -> str:
         reason = self.store.expiry_reason(self.record)
@@ -1315,22 +1662,34 @@ class AttachmentHost:
                 from unboundcode.memstore.secrets import redact
 
                 reply = redact(response or "")
-                # Audit finding 16: a detach during this turn suppresses the
-                # reply instead of landing it after the detach message.
-                if not self._stop.is_set():
+                # Audit finding 16: a reply that finishes during the detach
+                # wait lands before the detach notice; anything after the
+                # notice (or after a replacement) is suppressed.
+                if not self._detach_announced:
                     for chunk in _split_message(reply, 4_000):
+                        if self._detach_announced:
+                            break
                         await self.send(chunk)
             except Exception as error:  # noqa: BLE001 - the host stays alive
-                await self.send(f"Turn failed: {type(error).__name__}")
+                # N7: a detach during the turn must not land a failure notice
+                # after the detach announcement.
+                if not self._stop.is_set():
+                    await self.send(f"Turn failed: {type(error).__name__}")
             finally:
                 self._running = False
-                self.record["last_active"] = time.time()
-                try:
-                    self.store.touch(self.platform, self.chat_id)
-                except Exception:  # noqa: BLE001 - a store failure must not kill the loop
-                    pass
+                # N7: do not touch a record a newer host may own now.
+                if not self._stop.is_set():
+                    self.record["last_active"] = time.time()
+                    try:
+                        self.store.touch(
+                            self.platform,
+                            self.chat_id,
+                            expected_created_at=self.record.get("created_at"),
+                        )
+                    except Exception:  # noqa: BLE001 - a store failure must not kill the loop
+                        pass
 
-    async def send(self, text: str) -> None:
+    async def send(self, text: str) -> bool:
         # Plan D1: every outbound chat message passes the secret scanner,
         # including approval requests and error text. If the scanner cannot
         # run, send nothing rather than risk a leak.
@@ -1342,9 +1701,9 @@ class AttachmentHost:
             text = ""
         adapter = self._adapter or self.messenger.adapters.get(self.platform)
         if adapter is None or not adapter.is_configured() or not text:
-            return
+            return False
         try:
-            await adapter.send(
+            result = await adapter.send(
                 OutgoingMessage(
                     platform=self.platform,
                     chat_id=self.chat_id,
@@ -1352,11 +1711,23 @@ class AttachmentHost:
                     parse_mode=None,
                 )
             )
+            # N36: callers (approval broker) need to know a send failed.
+            return result is not False
         except Exception as error:  # noqa: BLE001
             logger.warning("attachment send failed: %s", type(error).__name__)
+            return False
 
 
 # ── Helpers used by the CLI and Messenger ─────────────────────────────
+
+
+_LAST_POLLING_REFUSAL: dict[str, str] = {}
+
+
+def last_polling_refusal(platform: Platform) -> str:
+    """Last refusal reason for one platform, for daemon status (finding 3)."""
+
+    return _LAST_POLLING_REFUSAL.get(platform.value, "")
 
 
 def acquire_polling_lock(
@@ -1374,13 +1745,19 @@ def acquire_polling_lock(
     lock = PollingLock(platform, owner=owner)
     acquired, reason = lock.acquire()
     if not acquired:
-        logger.warning(
-            "%s polling refused: %s Default chats on this platform will not "
-            "answer until the holder releases it.",
-            platform.value,
-            reason,
-        )
+        message = f"{platform.value} polling refused: {reason}"
+        # N34: the daemon retries, so do not repeat the same warning on every
+        # wait tick; log only when the holder or refusal changes.
+        changed = _LAST_POLLING_REFUSAL.get(platform.value) != message
+        _LAST_POLLING_REFUSAL[platform.value] = message
+        if changed:
+            logger.warning(
+                "%s Default chats on this platform will not answer until the "
+                "holder releases it.",
+                message,
+            )
         return None
+    _LAST_POLLING_REFUSAL.pop(platform.value, None)
     return lock
 
 
@@ -1395,8 +1772,16 @@ def attachment_for_chat(platform: Platform, chat_id: str) -> dict[str, Any] | No
             # gone (idle/max-age records of a dead host must not keep
             # swallowing the chat). A live host detaches itself on idle/max-age.
             if not _host_alive(record):
-                store.detach(platform, chat_id)
-                return None
+                removed = store.detach(
+                    platform,
+                    chat_id,
+                    expected_created_at=record.get("created_at"),
+                )
+                if removed:
+                    return None
+                # A newer attachment replaced this record between the read
+                # and the conditional detach (N42); keep that chat guarded.
+                return store.get(platform, chat_id)
         return record
     except Exception:  # noqa: BLE001 - an unreadable store must not unlock commands
         # A truthy sentinel makes Messenger drop the chat. Returning None here
@@ -1419,21 +1804,24 @@ def make_attach_code(
 
 
 async def _next_message(
-    adapter: Any, offset: int
+    adapter: Any,
+    offset: int,
+    *,
+    on_skipped: Callable[[IncomingMessage], Any] | None = None,
 ) -> tuple[IncomingMessage | None, int]:
     """Read one platform message for the attach handshake.
 
-    Audit finding 12: non-attach messages must not be consumed (the next
-    poller must still receive them). R1: stopping *before* the first
-    non-attach message livelocks — the same batch is re-fetched forever
-    and a later ``/attach`` in it is never seen. Instead scan the whole
-    batch for ``/attach`` without consuming anything before it; if none
-    is found, advance past the batch *in memory only* (the persisted
-    watermark is never saved past skipped ids here, so a restart or a
-    later poller still receives them). When an attach is found, only up
-    to and including it is consumed.
+    Audit finding 12 + N1: non-attach messages must not be lost while the
+    terminal holds the platform lock. Telegram's offset acknowledges every
+    earlier update in the batch, so scanning past a non-attach message and
+    later saving the attach offset would silently consume it. Instead pass
+    each skipped message to ``on_skipped`` (the default chat handler) before
+    consuming the attach. If no attach is found, the batch is advanced in
+    memory and the caller persists the watermark only after the skipped
+    messages were handled.
     """
 
+    identity = getattr(adapter, "poll_identity", lambda: "")()
     if hasattr(adapter, "get_updates"):
         updates = await adapter.get_updates(offset=offset, timeout=25)
         if not updates:
@@ -1442,41 +1830,73 @@ async def _next_message(
         for update in updates:
             update_id = int(update.get("update_id") or 0)
             batch_end = max(batch_end, update_id + 1)
+            callback = update.get("callback_query")
+            if isinstance(callback, dict):
+                # N31: advancing the offset past a callback permanently
+                # acknowledges it, even without a saved watermark. Answer it
+                # and route it through the default handler like a normal poll.
+                answer = getattr(adapter, "_api_call", None)
+                if callable(answer):
+                    try:
+                        await answer(
+                            "answerCallbackQuery",
+                            {"callback_query_id": callback.get("id", "")},
+                        )
+                    except Exception:  # noqa: BLE001 - spinner only
+                        pass
+                callback_message = _callback_incoming(
+                    getattr(adapter, "platform", Platform.TELEGRAM), callback
+                )
+                if callback_message is not None and on_skipped is not None:
+                    await on_skipped(callback_message)
+                continue
             message = await adapter.handle_webhook(update)
             if message is None:
-                # Callback queries and other non-message updates: the host
-                # poller handles callbacks itself (finding 15). Skip over
-                # them in memory; they are not attach messages.
                 continue
             if (message.text or "").strip().startswith("/attach "):
                 # Consume only up to and including the attach message.
                 return message, update_id + 1
-        # No attach in this batch: advance in memory only. The watermark is
-        # deliberately NOT saved — the next poller must still receive these.
+            if on_skipped is not None:
+                await on_skipped(message)
         return None, batch_end
     if hasattr(adapter, "receive_notification"):
         notification = await adapter.receive_notification()
         if not notification:
-            await asyncio.sleep(2.0)
+            # N50: the handshake adds its own 2-second sleep when the adapter
+            # reports an API error. Sleeping here too made that a 4-second
+            # wait; only an ordinary empty poll sleeps here.
+            if not str(getattr(adapter, "_last_api_error", "") or ""):
+                await asyncio.sleep(2.0)
+            return None, offset
+        receipt = notification.get("receiptId")
+        try:
+            receipt_int = int(receipt) if receipt is not None else 0
+        except (TypeError, ValueError):
+            receipt_int = 0
+        watermark = load_poll_watermark(Platform.WHATSAPP, identity=identity)
+        if receipt_int and receipt_int <= watermark:
+            deleted = await adapter.delete_notification(receipt)
+            if deleted is False:
+                await asyncio.sleep(2.0)
             return None, offset
         message = await adapter.handle_webhook(notification)
+        # N2: delete before handling so a failed delete retries instead of
+        # dispatching the same notification twice. A crash after the delete is
+        # at-most-once, matching the pollers.
+        if receipt:
+            deleted = await adapter.delete_notification(receipt)
+            if deleted is False:
+                await asyncio.sleep(2.0)
+                return None, offset
+            if receipt_int:
+                save_poll_watermark(
+                    Platform.WHATSAPP, receipt_int, identity=identity
+                )
         text = (message.text or "").strip() if message is not None else ""
         if message is not None and text.startswith("/attach "):
-            receipt = notification.get("receiptId")
-            if receipt:
-                await adapter.delete_notification(receipt)
-                save_poll_watermark(
-                    Platform.WHATSAPP, int(receipt)
-                )
             return message, offset
-        # Non-attach WhatsApp message. Green API redelivers the same head
-        # notification until its receipt is deleted, so leaving it queued
-        # would livelock the handshake (an /attach behind it could never be
-        # reached). Delete it to make progress; this loss window is limited
-        # to the handshake, during which this terminal holds the lock anyway.
-        receipt = notification.get("receiptId")
-        if receipt:
-            await adapter.delete_notification(receipt)
+        if message is not None and on_skipped is not None:
+            await on_skipped(message)
         return None, offset
     return None, offset
 
@@ -1495,11 +1915,11 @@ async def await_attachment(
     """Poll from this terminal until the phone sends ``/attach <code>``.
 
     The terminal owns the polling lock before the attachment exists, because
-    the attach message itself has to arrive somewhere. The handshake consumes
-    queued updates while it waits but ignores every non-attach message; the
-    host's timestamp check then refuses anything dated before the attach, so an
-    old command cannot run after a later attach. Draining first would race a
-    user who sends the code immediately.
+    the attach message itself has to arrive somewhere. Non-attach messages
+    seen during the handshake are answered by the default chat handler (N1)
+    instead of being consumed silently; the host's timestamp check then
+    refuses anything dated before the attach, so an old command cannot run
+    after a later attach.
     """
 
     store = store or AttachmentStore()
@@ -1507,6 +1927,10 @@ async def await_attachment(
     adapter = messenger.adapters.get(platform)
     if adapter is None or not adapter.is_configured():
         raise RuntimeError(f"{platform.value} is not configured")
+    if not _polling_transport_available(messenger, platform):
+        raise RuntimeError(
+            f"{platform.value} uses a webhook transport; attachments need polling"
+        )
     if not (
         hasattr(adapter, "get_updates")
         or hasattr(adapter, "receive_notification")
@@ -1514,33 +1938,84 @@ async def await_attachment(
         raise RuntimeError(
             f"{platform.value} uses a webhook transport; attachments need polling"
         )
-    lock = PollingLock(platform)
+    # N12: distinguish a handshake from an established attachment so a
+    # refusal names the right remedy (there is no attached chat to /detach
+    # from while a terminal is still waiting for the code).
+    lock = PollingLock(platform, owner="attach-handshake")
     acquired, reason = lock.acquire()
     if not acquired:
         raise RuntimeError(reason)
     host: AttachmentHost | None = None
+    identity = getattr(adapter, "poll_identity", lambda: "")()
     try:
-        # R1/R2: resume from the persisted watermark instead of 0. The
-        # watermark is only advanced past the attach message itself (in
-        # _next_message / below), never past skipped ids. The host starts
-        # past the attach (offset below), so skipped pre-attach messages
-        # are never replayed into the session; route()'s timestamp guard
-        # is the second line of defence.
-        offset = load_poll_watermark(platform)
+        offset = load_poll_watermark(platform, identity=identity)
         deadline = time.time() + max(30, int(ttl))
+        process = getattr(messenger, "process_and_reply", None)
+        skipped_processed = False
+
+        async def _on_skipped(message: IncomingMessage) -> None:
+            nonlocal skipped_processed
+            if not callable(process):
+                return
+            try:
+                await process(message)
+            except Exception as error:  # noqa: BLE001 - one failed default reply
+                # never aborts the attach handshake; the message was seen and
+                # acknowledged, so do not replay it into the default chat.
+                logger.warning(
+                    "default chat message failed during attach handshake: %s",
+                    type(error).__name__,
+                )
+            skipped_processed = True
+
         while time.time() < deadline:
-            message, offset = await _next_message(adapter, offset)
+            previous_offset = offset
+            skipped_processed = False
+            message, offset = await _next_message(
+                adapter,
+                offset,
+                on_skipped=_on_skipped if callable(process) else None,
+            )
             if message is None:
+                # N1: only persist past a batch after its skipped messages
+                # were actually handled.
+                if (
+                    skipped_processed
+                    and platform is Platform.TELEGRAM
+                    and offset
+                ):
+                    save_poll_watermark(platform, offset, identity=identity)
+                if offset == previous_offset:
+                    # N30: an API error returns immediately; do not spin at
+                    # 20 requests per second while the network is down.
+                    api_error = str(
+                        getattr(adapter, "_last_api_error", "") or ""
+                    )
+                    if api_error:
+                        await _recover_webhook_conflict(adapter, api_error)
+                    await asyncio.sleep(2.0 if api_error else 0.05)
                 continue
             text = (message.text or "").strip()
             if not text.startswith("/attach "):
                 continue
+            # N1: the attach update is consumed now. For Telegram the offset
+            # acknowledges every earlier update in the batch, so persist it
+            # after the skipped messages were handled (or after consuming the
+            # attach) to avoid replaying it into the default chat later.
+            if platform is Platform.TELEGRAM:
+                save_poll_watermark(platform, offset, identity=identity)
             if not is_private_chat(
                 platform, message.chat_id, message.sender_id
             ):
                 continue
+            received_code = text.partition(" ")[2].strip()
+            # N25: this handshake belongs to one session/code. Never consume
+            # another pending session's code (which may carry a different
+            # profile) just because it arrived on the same platform.
+            if received_code.casefold() != str(code).strip().casefold():
+                continue
             record = store.consume_code(
-                text.partition(" ")[2].strip(),
+                received_code,
                 platform,
                 message.chat_id,
                 message.sender_id,
@@ -1548,24 +2023,31 @@ async def await_attachment(
             if record is None:
                 # A stranger gets no oracle from a wrong or expired code.
                 continue
-            # The attach message is consumed; persist past it (R2). Skipped
-            # non-attach ids before it stay unacknowledged for the next
-            # poller — save_poll_watermark only ever moves forward, and the
-            # host's own offset below starts past them so it never replays
-            # them into the attached session (route()'s timestamp guard also
-            # refuses anything dated before the attach).
-            if platform is Platform.TELEGRAM:
-                save_poll_watermark(platform, offset)
-            candidate = AttachmentHost(
-                agent,
-                record,
-                store=store,
-                messenger=messenger,
-                offset=offset,
-            )
             # Assign only after start succeeds: the outer finally releases the
             # lock when no host owns it.
-            await candidate.start(lock_held=True)
+            try:
+                candidate = AttachmentHost(
+                    agent,
+                    record,
+                    store=store,
+                    messenger=messenger,
+                    offset=offset,
+                    lock=lock,
+                )
+                await candidate.start(lock_held=True)
+            except Exception:
+                # N19: consume_code already wrote the attachment record. If
+                # the host cannot start, remove it instead of leaving a live
+                # pid record that swallows the chat until idle expiry.
+                try:
+                    store.detach(
+                        platform,
+                        message.chat_id,
+                        expected_created_at=record.get("created_at"),
+                    )
+                except Exception:  # noqa: BLE001 - the original error wins
+                    pass
+                raise
             host = candidate
             if on_attached is not None:
                 try:

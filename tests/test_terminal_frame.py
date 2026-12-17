@@ -375,6 +375,80 @@ def test_bottom_button_appears_when_scrolled_up_and_returns_to_newest() -> None:
     assert "↓ Bottom" not in stream.getvalue()
 
 
+def test_suspend_keeps_alt_screen_and_resume_clears_transient(monkeypatch) -> None:
+    """Transient prompts draw on the frame screen and leave no residue."""
+
+    stream = io.StringIO()
+    console = Console(file=stream, width=40, height=10, force_terminal=True)
+    monkeypatch.setattr(terminal_frame, "_isatty", lambda _stream: True)
+    monkeypatch.setattr(console, "legacy_windows", False)
+    alt: list[bool] = []
+    monkeypatch.setattr(
+        console,
+        "set_alt_screen",
+        lambda flag: alt.append(flag) or True,
+        raising=False,
+    )
+    monkeypatch.setattr(console, "show_cursor", lambda _flag: None, raising=False)
+    monkeypatch.setattr(
+        console,
+        "clear",
+        lambda: stream.write("<CLEAR>"),
+        raising=False,
+    )
+    frame = TerminalFrame(console, bottom=lambda: Text("PROMPT"))
+    assert frame.start()
+    try:
+        assert alt == [True]
+        stream.seek(0)
+        stream.truncate(0)
+        frame.suspend()
+        assert frame.suspended and not frame.active
+        # A prompt must not leave the alternate screen: the normal screen
+        # (and the terminal history behind it) must stay untouched.
+        assert alt == [True]
+        assert console.file is stream
+        assert "<CLEAR>" in stream.getvalue()
+        console.print("Permission Request")
+        assert "Permission Request" in stream.getvalue()
+        assert all("Permission Request" not in row.plain for row in frame._lines)
+
+        stream.seek(0)
+        stream.truncate(0)
+        frame.resume()
+        assert frame.active and not frame.suspended
+        assert alt == [True]
+        assert console.file is not stream
+        assert "<CLEAR>" in stream.getvalue()
+        assert "PROMPT" in stream.getvalue()
+    finally:
+        frame.close()
+    assert alt == [True, False]
+
+
+def test_close_while_suspended_leaves_the_alt_screen(monkeypatch) -> None:
+    stream = io.StringIO()
+    console = Console(file=stream, width=40, height=10, force_terminal=True)
+    monkeypatch.setattr(terminal_frame, "_isatty", lambda _stream: True)
+    monkeypatch.setattr(console, "legacy_windows", False)
+    alt: list[bool] = []
+    monkeypatch.setattr(
+        console,
+        "set_alt_screen",
+        lambda flag: alt.append(flag) or True,
+        raising=False,
+    )
+    monkeypatch.setattr(console, "show_cursor", lambda _flag: None, raising=False)
+    monkeypatch.setattr(console, "clear", lambda: None, raising=False)
+    frame = TerminalFrame(console, bottom=lambda: Text("PROMPT"))
+    assert frame.start()
+    frame.suspend()
+    assert alt == [True]
+    frame.close()
+    assert alt == [True, False]
+    assert not frame.active and not frame.suspended
+
+
 def test_resize_key_reported_once(monkeypatch) -> None:
     import shutil
 

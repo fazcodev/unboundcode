@@ -275,6 +275,23 @@ def test_pick_delete_key_acts_on_the_highlighted_row(monkeypatch) -> None:
     assert result == "anthropic"
 
 
+def test_pick_delete_notice_is_shown(monkeypatch) -> None:
+    stream = StringIO()
+    console = Console(file=stream, force_terminal=True, width=80, height=20)
+
+    def on_delete(value: str):
+        return ITEMS[1:], "Deleted one."
+
+    monkeypatch.setattr(
+        "unboundcode.agent.terminal_keys.KeyReader",
+        lambda **_kwargs: FakeReader(["delete", "esc"]),
+    )
+    monkeypatch.setattr(terminal_menu, "_interactive", lambda: True)
+
+    assert pick(console, "Pick", ITEMS, on_delete=on_delete) is None
+    assert "Deleted one." in stream.getvalue()
+
+
 def test_pick_search_then_enter_uses_a_custom_id(monkeypatch) -> None:
     keys = [*"my/provider:free", "enter"]
     monkeypatch.setattr(

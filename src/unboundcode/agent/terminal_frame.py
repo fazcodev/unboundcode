@@ -688,7 +688,7 @@ class TerminalFrame:
             self.console.file = stream  # type: ignore[assignment]
             self._unpin_width()
             self.console.show_cursor(True)
-            if was_active:
+            if was_active or was_suspended:
                 # Leaving the alternate screen brings the normal screen back
                 # as it was, banner included. Do not clear it: the goodbye
                 # line goes there.
@@ -711,33 +711,38 @@ class TerminalFrame:
     # ── Suspension (permission prompts, pickers, browsers) ─────────────────
 
     def suspend(self) -> None:
-        """Leave the alternate screen so a blocking prompt can use it.
+        """Clear the frame screen and let a blocking prompt use the stream.
 
-        Capture is detached first, so anything the prompt prints goes to the
-        real terminal instead of the chat buffer.
+        The alternate screen stays active so the normal screen (with the
+        terminal history and banner) is never written to. The prompt draws on
+        the frame's own screen; :meth:`resume` clears it and repaints the chat,
+        so answered prompts and menus leave no residue behind later pickers.
         """
 
         with self._lock:
-            if not self._active or self._suspended:
+            if not self._active or self._suspended or self._closed:
                 return
             self._suspended = True
+            self._active = False
             stream = self._stream
             capture = self._capture
-            self._active = False
         if stream is None:
             return
         try:
-            if capture is not None:
-                capture.flush()
-            self.console.file = stream  # type: ignore[assignment]
-            self._unpin_width()
-            self.console.show_cursor(True)
-            self.console.set_alt_screen(False)
+            with self._paint_lock:
+                if capture is not None:
+                    capture.flush()
+                self.console.file = stream  # type: ignore[assignment]
+                self._unpin_width()
+                self.console.show_cursor(True)
+                self.console.clear()
+                self._painted = []
+                self._painted_size = (0, 0)
         except Exception:  # noqa: BLE001 - suspending is best-effort
             pass
 
     def resume(self) -> None:
-        """Re-take the alternate screen after a suspended prompt."""
+        """Clear the suspended prompt or menu and repaint the frame in place."""
 
         with self._lock:
             if self._closed or not self._suspended or self._active:
@@ -747,27 +752,27 @@ class TerminalFrame:
         if stream is None or capture is None:
             return
         try:
-            if not self.console.set_alt_screen(True):
-                return
-            self.console.show_cursor(False)
-            self.console.clear()
-            self._pin_width(self._real_size()[0])
-            self.console.file = capture  # type: ignore[assignment]
+            with self._paint_lock:
+                self.console.file = stream  # type: ignore[assignment]
+                self._unpin_width()
+                self.console.show_cursor(False)
+                self.console.clear()
+                self._pin_width(self._real_size()[0])
+                self.console.file = capture  # type: ignore[assignment]
+                self._painted = []
+                self._painted_size = (0, 0)
         except Exception:  # noqa: BLE001 - resuming is best-effort
             # Stay suspended so the next resume() retries from a known state
             # instead of stranding a dead frame that still looks available.
             try:
                 self.console.file = stream  # type: ignore[assignment]
                 self._unpin_width()
-                self.console.set_alt_screen(False)
             except Exception:  # noqa: BLE001 - restoring is best-effort
                 pass
             return
         with self._lock:
             self._suspended = False
             self._active = True
-            self._painted = []
-            self._painted_size = (0, 0)
         self.repaint()
 
     # ── Bottom block ────────────────────────────────────────────────────────
@@ -1744,12 +1749,13 @@ def close_frame() -> None:
 
 @contextmanager
 def suspended_frame() -> Iterator[TerminalFrame | None]:
-    """Leave the frame for a blocking picker or prompt, then resume it.
+    """Give a blocking picker or prompt the frame's screen, then repaint.
 
     Rich ``Live`` menus and ``Prompt.ask`` write through ``console.file``.
     While the frame owns that file, their output would be captured into the
-    chat and the user would see nothing. Suspend restores the real screen for
-    the prompt; the frame repaints when the prompt returns.
+    chat and the user would see nothing. Suspend detaches capture and clears
+    the frame for the prompt without leaving the alternate screen; resume
+    clears the prompt and repaints the chat.
     """
 
     frame = get_frame()

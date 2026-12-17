@@ -18,7 +18,6 @@ from unboundcode.sessions.open_lock import (
     open_holder,
     release_session_open,
 )
-from unboundcode.worktrees.lock import process_start_time
 
 
 def _key() -> SessionKey:
@@ -238,6 +237,21 @@ def test_bare_id_normalizes_to_unboundcode_agent(tmp_path: Path) -> None:
         assert open_holder(tmp_path, bare) is not None
     finally:
         handle.release()
+
+
+def test_cli_claims_a_fresh_chat_session(tmp_path: Path) -> None:
+    """A fresh interactive chat must hold its open lock from the start."""
+    from unboundcode import cli
+
+    store = SessionStore(tmp_path)
+    session = store.create(agent_id="unboundcode", session_id="fresh001")
+    agent = SimpleNamespace(session_store=store, session_key=session.key)
+    cli._claim_open_session(agent)
+    try:
+        assert open_holder(tmp_path, session.key) is not None
+        assert getattr(agent, "_open_session_lock", None) is not None
+    finally:
+        release_session_open(session.key, tmp_path)
 
 
 def test_switch_session_releases_previous(tmp_path: Path) -> None:

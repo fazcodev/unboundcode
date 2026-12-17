@@ -1288,7 +1288,13 @@ def test_the_previous_checkpoint_is_not_repeated_inside_the_span() -> None:
     assert "UNIQUE-CHECKPOINT-TEXT" not in span
     # A rule that exists only in checkpoint text is not a user quote.
     assert "checkpoint-only rule" not in result.checkpoint.pinned_rules
-    assert result.checkpoint.active_request.startswith("turn two")
+    # The cut lands on a clean user boundary, so turn two is in the tail and
+    # no older, completed request is labelled active.
+    assert result.checkpoint.active_request == ""
+    assert any(
+        (message.content or "").startswith("turn two")
+        for message in result.messages
+    )
 
 
 def test_a_chunked_fold_carries_rules_into_the_next_prompt() -> None:
@@ -1361,10 +1367,15 @@ def test_the_shrink_pass_folds_the_skipped_span_instead_of_dropping_it() -> None
     # silently discarded.
     second_span = provider.prompts[1].split("CONVERSATION TO SUMMARIZE:", 1)[1]
     assert "big retained request" in second_span
-    # The latest request moved into the checkpoint verbatim, not lost.
-    assert result.checkpoint.active_request == "later request"
+    # The latest request stays verbatim in the tail, so it is not duplicated
+    # as an active request in the checkpoint.
+    assert result.checkpoint.active_request == ""
+    assert any(
+        (message.content or "").startswith("later request")
+        for message in result.messages
+    )
     assert "later answer" in [m.content for m in result.messages]
-    assert result.checkpoint.through_seq == 6
+    assert result.checkpoint.through_seq == 5
 
 
 def test_stage_a_clears_the_current_turn_only_when_asked() -> None:
@@ -2395,3 +2406,251 @@ def test_auto_compaction_still_runs_at_the_hard_limit(tmp_path: Path) -> None:
         assert agent._checkpoint is not None
     finally:
         agent.close()
+
+
+# 23 ── Review regressions: source fidelity, active requests, retry, parse ──
+
+
+def test_stage_a_clear_keeps_original_content_for_summary_and_state() -> None:
+    """Cleared tool results must still reach state extraction and the summary."""
+
+    provider = FakeProvider()
+    messages = [
+        Message(role="system", content="sys", seq=0),
+        _user("old question " + "u" * 300, 1),
+        _call("c1", "bash_execute", {"command": "pytest"}, 2),
+        _result(
+            "c1",
+            "bash_execute",
+            "Error: boom happened\nexit code 1\n" + "x" * 5_000,
+            3,
+        ),
+        _assistant("old answer " + "a" * 300, 4),
+        _user("new question " + "q" * 1_200, 5),
+        _assistant("latest answer " + "z" * 1_200, 6),
+    ]
+    result = asyncio.run(
+        ContextCompactor(
+            provider,
+            config=ContextConfig(keep_recent_tool_results=0),
+        ).compact(
+            messages,
+            trigger="manual",
+            force=True,
+            budget=tiny_budget(trigger=300, target=300, keep=100, hard=10_000),
+        )
+    )
+    assert result.ok and result.checkpoint is not None
+    assert result.cleared_results == 1
+    assert result.checkpoint.state["errors"]
+    assert "boom happened" in result.checkpoint.state["errors"][0]
+    assert result.checkpoint.state["commands"] == ["pytest (error)"]
+    prompt = provider.prompts[0]
+    assert "exit code 1" in prompt
+    assert "cleared to save context" not in prompt
+
+
+def test_stage_a_only_clear_keeps_memory_and_does_not_reset_context(
+    tmp_path: Path,
+) -> None:
+    """A cleared-only in-memory result keeps the current turn's memory part."""
+
+    from unboundcode.agent.enhanced_loop import EnhancedAgentLoop
+
+    settings = Settings(
+        context=ContextConfig(
+            auto_compact=True,
+            window_overrides={"test/model": 40_000},
+            keep_recent_tool_results=0,
+        )
+    )
+    agent = EnhancedAgentLoop(
+        provider=OverflowProvider(),
+        tools=[],
+        project_path=tmp_path,
+        enable_memory=False,
+        memory_read_only=True,
+        enable_audit=False,
+        enable_heartbeat=False,
+        auto_route_model=False,
+        sessions_dir=tmp_path / "sessions",
+        console=Console(file=io.StringIO()),
+        settings=settings,
+    )
+    stripped = 0
+    briefs = 0
+
+    class StubMemory:
+        def strip_for_compaction(self, messages):
+            nonlocal stripped
+            stripped += 1
+            return messages
+
+        def request_brief(self) -> None:
+            nonlocal briefs
+            briefs += 1
+
+    agent.memory_context = StubMemory()  # type: ignore[assignment]
+    marker = (
+        '\n\n<unboundcode_memory turn="1">\nPROJECT BRIEF\n'
+        "</unboundcode_memory>"
+    )
+    agent.messages = [
+        Message(role="system", content="sys", seq=0),
+        _user("question", 1),
+        _call("c1", "bash_execute", {"command": "pytest"}, 2),
+        _result("c1", "bash_execute", "old " * 25_000, 3),
+        _assistant("done", 4),
+        _user("next question" + marker, 5),
+        _assistant("ok", 6),
+    ]
+    try:
+        result = asyncio.run(agent._maybe_compact(trigger="auto"))
+        assert result.method == "cleared"
+        assert result.ok
+        assert result.checkpoint is None
+        assert stripped == 0
+        assert briefs == 0
+        assert any(
+            "<unboundcode_memory" in (message.content or "")
+            for message in agent.messages
+        )
+    finally:
+        agent.close()
+
+
+def test_active_request_is_empty_when_the_tail_starts_with_a_user_turn() -> None:
+    messages = [
+        Message(role="system", content="sys", seq=0),
+        _user("old request " + "o" * 600, 1),
+        _assistant("old answer " + "a" * 600, 2),
+        _user("new request", 3),
+        _assistant("new answer", 4),
+    ]
+    result = asyncio.run(
+        ContextCompactor(FakeProvider(), config=ContextConfig()).compact(
+            messages,
+            trigger="manual",
+            force=True,
+            budget=tiny_budget(trigger=10, target=2_000, keep=100),
+        )
+    )
+    assert result.ok and result.checkpoint is not None
+    assert result.messages is not None
+    assert result.messages[-2].content == "new request"
+    assert result.checkpoint.active_request == ""
+
+
+def test_synthetic_user_messages_are_not_active_requests_or_pinned_rules() -> None:
+    stuck = "[SYSTEM] You MUST stop using tools and provide your final answer NOW."
+    provider = FakeProvider(
+        response=f"## RULES\n- {stuck}\n## GOAL\nx\n## NEXT\ny\n"
+    )
+    messages = [
+        Message(role="system", content="sys", seq=0),
+        _user("Real task", 1),
+        _call("c1", "bash_execute", {"command": "sleep 5"}, 2),
+        _result("c1", "bash_execute", "r" * 1_000, 3),
+        Message(role="user", content=stuck),
+        _call("c2", "bash_execute", {"command": "echo ok"}, 4),
+        _result("c2", "bash_execute", "ok", 5),
+    ]
+    result = asyncio.run(
+        ContextCompactor(provider, config=ContextConfig()).compact(
+            messages,
+            trigger="manual",
+            force=True,
+            budget=tiny_budget(trigger=10, target=2_000, keep=100),
+        )
+    )
+    assert result.ok and result.checkpoint is not None
+    assert result.checkpoint.active_request == "Real task"
+    assert result.checkpoint.pinned_rules == []
+    assert result.rules_dropped >= 1
+
+
+def test_parse_summary_accepts_reordered_sections() -> None:
+    from unboundcode.context_engine.compaction import parse_summary
+
+    text = (
+        "## GOAL\nFix the auth bug\n"
+        "## PROGRESS\nEdited auth.py\n"
+        "## RULES\n- Always run pytest\n"
+        "## NEXT\nRun tests\n"
+    )
+    summary, rules = parse_summary(text)
+    assert rules == ["Always run pytest"]
+    assert "Fix the auth bug" in summary
+    assert "Edited auth.py" in summary
+    assert "Run tests" in summary
+    assert "Always run pytest" not in summary
+
+
+class _AlwaysOverflowProvider:
+    """Always overflows a normal request; answers compaction prompts."""
+
+    config = ProviderConfig(model="test/model")
+
+    def __init__(self) -> None:
+        self.primary_calls = 0
+        self.summary_prompts: list[str] = []
+
+    async def chat(
+        self,
+        messages: list[Message],
+        tools=None,
+        temperature: float = 0.7,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+    ) -> LLMResponse:
+        prompt = messages[0].content or ""
+        if COMPACTION_PROMPT_MARKER in prompt:
+            self.summary_prompts.append(prompt)
+            return LLMResponse(content=VALID_SUMMARY, usage={"prompt_tokens": 10})
+        self.primary_calls += 1
+        raise RuntimeError("maximum context length exceeded")
+
+
+def test_overflow_retry_compacts_only_once_per_request(tmp_path: Path) -> None:
+    from unboundcode.agent.enhanced_loop import EnhancedAgentLoop
+
+    settings = Settings(
+        context=ContextConfig(auto_compact=False, window_overrides={"test/model": 40_000})
+    )
+    provider = _AlwaysOverflowProvider()
+
+    async def scenario() -> tuple[str, int]:
+        agent = EnhancedAgentLoop(
+            provider=provider,
+            tools=[],
+            project_path=tmp_path,
+            enable_memory=False,
+            memory_read_only=True,
+            enable_audit=False,
+            enable_heartbeat=False,
+            auto_route_model=False,
+            sessions_dir=tmp_path / "sessions",
+            console=Console(file=io.StringIO()),
+            settings=settings,
+        )
+        agent._restored_messages = conversation(turns=20, chars=2_000)[1:]
+        attempts = 0
+        original_compact = agent.context_compactor.compact
+
+        async def counting_compact(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            return await original_compact(*args, **kwargs)
+
+        agent.context_compactor.compact = counting_compact  # type: ignore[method-assign]
+        try:
+            answer = await agent.run("now")
+        finally:
+            agent.close()
+        return answer, attempts
+
+    answer, attempts = asyncio.run(scenario())
+    assert provider.primary_calls == 2
+    assert attempts == 1
+    assert len(provider.summary_prompts) == 1
+    assert answer.startswith("Error:")

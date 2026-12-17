@@ -269,7 +269,7 @@ def restore_context(session: ConversationSession) -> list["Message"]:
     start = max(0, int(checkpoint.through_seq or 0))
     if start > len(session.messages):
         logger.warning(
-            "checkpoint %s points past the session end (%s > %s); using full history",
+            "checkpoint %s points past the session end (%s > %s); clamping to the session end",
             checkpoint.id,
             start,
             len(session.messages),
@@ -447,6 +447,11 @@ class SessionStore:
             key = SessionKey.parse(key)
 
         path = self._get_session_path(key)
+        if not path.exists():
+            # The session file was deleted. Opening it in append mode would
+            # create a meta-less file that lists as a broken session again.
+            logger.warning("Refusing to append to deleted session %s", key)
+            return 0
 
         # Load before writing. Loading after the append would read the line
         # just written and append it to the cache a second time.
@@ -478,6 +483,9 @@ class SessionStore:
             key = SessionKey.parse(key)
 
         path = self._get_session_path(key)
+        if not path.exists():
+            logger.warning("Refusing to checkpoint deleted session %s", key)
+            return
 
         # Load before writing: the new record is not in the cache yet, and a
         # load after the write would count it twice.

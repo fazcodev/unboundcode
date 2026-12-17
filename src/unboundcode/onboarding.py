@@ -902,7 +902,7 @@ def load_config() -> dict[str, Any]:
     config_path = get_config_path()
     if not config_path.exists():
         return {}
-    with open(config_path) as f:
+    with open(config_path, encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}
     if not isinstance(data, dict):
         return {}
@@ -951,7 +951,7 @@ def save_credential(provider: str, api_key: str) -> None:
     creds = {}
     if creds_path.exists():
         try:
-            with open(creds_path) as f:
+            with open(creds_path, encoding="utf-8") as f:
                 creds = yaml.safe_load(f) or {}
         except Exception:
             creds = {}
@@ -968,7 +968,7 @@ def load_credential(provider: str) -> str | None:
     """
     creds_path = get_credentials_path()
     if creds_path.exists():
-        with open(creds_path) as f:
+        with open(creds_path, encoding="utf-8") as f:
             creds = yaml.safe_load(f) or {}
         saved = creds.get(provider)
         # A terminal can store a stray control byte as the whole value. That
@@ -1396,7 +1396,7 @@ def _setup_messaging() -> bool:
         "  3. Copy the bot token\n"
     )
 
-    token = Prompt.ask("Bot token")
+    token = Prompt.ask("Bot token", password=True)
     if not token or ":" not in token:
         console.print(
             "[yellow]Invalid token — skipping. Set up later with: unboundcode messaging setup telegram[/yellow]")
@@ -1407,23 +1407,27 @@ def _setup_messaging() -> bool:
 
         from unboundcode.messaging import TelegramAdapter, get_messenger
 
-        messenger = get_messenger()
-        messenger.configure_telegram(token)
+        async def _probe_telegram() -> dict:
+            tg = TelegramAdapter(bot_token=token)
+            try:
+                return await tg.get_me()
+            finally:
+                await tg.close()
 
-        tg = TelegramAdapter(bot_token=token)
-        bot_info = asyncio.run(tg.get_me())
-        asyncio.run(tg.close())
+        bot_info = asyncio.run(_probe_telegram())
+        if not bot_info:
+            console.print(
+                "[yellow]Could not verify token — setup was not saved. Check the "
+                "token and retry with: unboundcode messaging setup telegram[/yellow]")
+            return False
 
-        if bot_info:
-            console.print(
-                f"[green]✓ Connected![/green] Bot: @{bot_info.get('username', '?')}")
-            console.print(
-                "[dim]Send /start to your bot on Telegram to register for notifications.[/dim]")
-            return True
-        else:
-            console.print(
-                "[yellow]Could not verify token — check it later.[/yellow]")
-            return True  # Still saved
+        get_messenger().configure_telegram(token)
+        console.print(
+            f"[green]✓ Connected![/green] Bot: @{bot_info.get('username', '?')}")
+        console.print(
+            "[dim]Run `unboundcode messaging pair`, then send /pair <code> to the "
+            "bot to pair your chat.[/dim]")
+        return True
     except Exception as e:
         console.print(f"[yellow]Telegram setup failed: {e}[/yellow]")
         console.print(

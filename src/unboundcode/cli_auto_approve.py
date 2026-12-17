@@ -134,11 +134,14 @@ def ask_resume_auto_approve(agent: Any, output: Console) -> bool:
     metadata = getattr(session, "metadata", None) or {}
     if not bool(metadata.get(AUTO_APPROVE_STATE)):
         return False
+    from unboundcode.agent.terminal_frame import suspended_frame
+
     try:
-        answer = output.input(
-            "[bold yellow]This session had auto-approve ON. "
-            "Turn it on again? [y/N]: [/bold yellow]"
-        )
+        with suspended_frame():
+            answer = output.input(
+                "[bold yellow]This session had auto-approve ON. "
+                "Turn it on again? [y/N]: [/bold yellow]"
+            )
     except (EOFError, KeyboardInterrupt, OSError):
         answer = ""
     enabled = str(answer).strip().casefold() in {"y", "yes"}

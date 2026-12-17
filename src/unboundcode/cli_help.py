@@ -765,9 +765,10 @@ COMMAND_DETAILS: dict[str, CommandDetails] = {
             "only inside the hidden workspace; your repo's branch "
             "list is untouched, and toggling never switches sessions.",
             "In isolated mode the agent cannot read or write main "
-            "directly: investigate main's movement with status, fold "
-            "non-overlapping changes in with sync, and let merge-back "
-            "apply results. Writes outside the workspace are refused.",
+            "directly. Main changes are checked automatically during the "
+            "turn and reported in the conversation; status and sync remain "
+            "available to you, and merge-back applies results. Writes "
+            "outside the workspace are refused.",
             "Clean merges apply automatically at each turn end and "
             "the session stays isolated. On conflict nothing is "
             "applied: review diffs, decide per file, then resolve.",

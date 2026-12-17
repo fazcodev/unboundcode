@@ -166,9 +166,12 @@ async def handle_forget_command(
     global_fact = "--global" in flags
     if hard:
         scope = " (global fact)" if global_fact else ""
-        confirmed = await asyncio.to_thread(
-            Confirm.ask, f"Permanently delete {uid}{scope}?", default=False
-        )
+        from unboundcode.agent.terminal_frame import suspended_frame
+
+        with suspended_frame():
+            confirmed = await asyncio.to_thread(
+                Confirm.ask, f"Permanently delete {uid}{scope}?", default=False
+            )
         if not confirmed:
             out.print("[dim]Cancelled.[/dim]")
             return True
@@ -421,7 +424,10 @@ def _memory_models_extraction(agent: Any, console: Console) -> None:
         if chosen is None:
             return
         if chosen == "__custom__":
-            entered = Prompt.ask("Light model (provider/model)").strip()
+            from unboundcode.agent.terminal_frame import suspended_frame
+
+            with suspended_frame():
+                entered = Prompt.ask("Light model (provider/model)").strip()
             if not entered:
                 _memory_notice(console, "[yellow]Cancelled.[/yellow]")
                 return
@@ -431,9 +437,13 @@ def _memory_models_extraction(agent: Any, console: Console) -> None:
         else:
             _memory_notice(console, "[yellow]Choose a custom hosted model first.[/yellow]")
             return
-        if not Confirm.ask(
-            f"Send capped, redacted session digests to {model} for extraction?"
-        ):
+        from unboundcode.agent.terminal_frame import suspended_frame
+
+        with suspended_frame():
+            confirmed = Confirm.ask(
+                f"Send capped, redacted session digests to {model} for extraction?"
+            )
+        if not confirmed:
             _memory_notice(console, "[dim]Cancelled.[/dim]")
             return
         confirm_hosted = True
@@ -481,7 +491,10 @@ def _memory_models_recall(console: Console) -> None:
         if value is None:
             return
         if value == "__custom__":
-            value = Prompt.ask("Embedder model id").strip()
+            from unboundcode.agent.terminal_frame import suspended_frame
+
+            with suspended_frame():
+                value = Prompt.ask("Embedder model id").strip()
             if not value:
                 return
         elif value == "__off__":
@@ -507,7 +520,10 @@ def _memory_models_recall(console: Console) -> None:
         if value is None:
             return
         if value == "__custom__":
-            value = Prompt.ask("Reranker model dir or name").strip() or "none"
+            from unboundcode.agent.terminal_frame import suspended_frame
+
+            with suspended_frame():
+                value = Prompt.ask("Reranker model dir or name").strip() or "none"
         _write_memory_setting("reranker", value)
         note = (
             " [dim]Takes effect for new sessions; "
@@ -585,10 +601,14 @@ async def handle_memory_models_command(
                 return True
             from rich.prompt import Confirm
 
-            if not Confirm.ask(
-                f"Send capped, redacted session digests to {model} "
-                "for extraction?"
-            ):
+            from unboundcode.agent.terminal_frame import suspended_frame
+
+            with suspended_frame():
+                confirmed = Confirm.ask(
+                    f"Send capped, redacted session digests to {model} "
+                    "for extraction?"
+                )
+            if not confirmed:
                 _memory_notice(out, "[dim]Cancelled.[/dim]")
                 return True
             confirm_hosted = True

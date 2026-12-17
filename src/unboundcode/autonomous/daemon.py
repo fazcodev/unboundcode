@@ -36,6 +36,29 @@ from rich.console import Console
 console = Console()
 
 
+def _chat_approval_prompt(
+    tool_name: str, arguments: dict[str, Any], reason: str
+) -> str | None:
+    """Safe chat approval prompt; None when the payload cannot be summarized.
+
+    N33: the daemon used to send `describe_tool_call` output, which includes
+    the full shell command or arbitrary argument preview to Telegram or
+    WhatsApp. Use the same content-free digest as attached chats; tools that
+    cannot be judged from a digest (bash_execute, free-text arguments) fail
+    closed.
+    """
+
+    from unboundcode.messaging_attach import _approval_digest
+
+    detail = _approval_digest(tool_name, arguments)
+    if detail is None:
+        return None
+    lines = ["Approve this action?", f"`{detail}`"]
+    if reason:
+        lines.append(f"Reason: {str(reason)[:150]}")
+    return "\n".join(lines)
+
+
 class DaemonStatus(str, Enum):
     STARTING = "starting"
     RUNNING = "running"
@@ -106,6 +129,7 @@ class DaemonTask:
             "started_at": self.started_at,
             "completed_at": self.completed_at,
             "retry_count": self.retry_count,
+            "max_retries": self.max_retries,
         }
 
     @classmethod
@@ -126,45 +150,85 @@ class DaemonTask:
             started_at=d.get("started_at"),
             completed_at=d.get("completed_at"),
             retry_count=d.get("retry_count", 0),
+            max_retries=int(d.get("max_retries", 2)),
         )
 
 
 class TaskQueue:
-    """Persistent priority task queue backed by JSON file."""
+    """Persistent priority task queue backed by JSON file.
+
+    The daemon, CLI, and dashboard share this file. Every change runs under
+    an OS file lock and reloads the file first, so a stale process cannot drop
+    a task another process pushed. Writes are atomic and owner-only because
+    task descriptions and results can contain private project data.
+    """
 
     def __init__(self, queue_dir: Path | None = None):
+        from unboundcode.auth.file_security import restrict_dir_to_owner
+
         self.queue_dir = queue_dir or (Path.home() / ".unboundcode" / "daemon")
         self.queue_dir.mkdir(parents=True, exist_ok=True)
+        restrict_dir_to_owner(self.queue_dir)
         self.queue_file = self.queue_dir / "task_queue.json"
+        self._lock_path = self.queue_dir / "task_queue.lock"
         self._tasks: list[DaemonTask] = []
         self._load()
 
     def _load(self) -> None:
         if self.queue_file.exists():
             try:
-                with open(self.queue_file) as f:
+                with open(self.queue_file, encoding="utf-8") as f:
                     data = json.load(f)
                 self._tasks = [DaemonTask.from_dict(t) for t in data]
             except (json.JSONDecodeError, Exception):
                 self._tasks = []
 
     def _save(self) -> None:
-        with open(self.queue_file, "w") as f:
-            json.dump([t.to_dict() for t in self._tasks], f, indent=2)
+        from unboundcode.auth.file_security import (
+            restrict_dir_to_owner,
+            restrict_to_owner,
+        )
+
+        self.queue_dir.mkdir(parents=True, exist_ok=True)
+        restrict_dir_to_owner(self.queue_dir)
+        temporary = self.queue_file.with_name(
+            f"{self.queue_file.name}.{os.getpid()}.tmp"
+        )
+        temporary.write_text(
+            json.dumps([t.to_dict() for t in self._tasks], indent=2),
+            encoding="utf-8",
+        )
+        restrict_to_owner(temporary)
+        from unboundcode.auth.file_security import replace_file
+
+        replace_file(temporary, self.queue_file)
+
+    def _locked(self, mutate: Any, *, save: bool = True) -> Any:
+        from unboundcode.messaging import _file_lock
+
+        with _file_lock(self._lock_path):
+            self._load()
+            result = mutate()
+            if save:
+                self._save()
+            return result
 
     def push(self, task: DaemonTask) -> str:
         """Add a task to the queue. Returns task_id."""
-        self._tasks.append(task)
-        self._save()
-        return task.task_id
+
+        def _mutate() -> str:
+            self._tasks.append(task)
+            return task.task_id
+
+        return str(self._locked(_mutate))
 
     def pop(self) -> DaemonTask | None:
         """Get the highest-priority queued task.
 
-        Re-reads from disk to pick up tasks added by other code paths
-        (e.g. Telegram handler pushing tasks via a separate TaskQueue instance).
+        Reloads under the lock so tasks pushed by another process (e.g. the
+        Telegram handler in the web process) are picked up and preserved.
         """
-        self._load()  # Refresh from disk
+
         priority_order = [
             TaskPriority.CRITICAL,
             TaskPriority.HIGH,
@@ -172,39 +236,86 @@ class TaskQueue:
             TaskPriority.LOW,
             TaskPriority.BACKGROUND,
         ]
-        for priority in priority_order:
-            for task in self._tasks:
-                if task.status == TaskStatus.QUEUED and task.priority == priority:
-                    task.status = TaskStatus.RUNNING
-                    task.started_at = time.time()
-                    self._save()
-                    return task
-        return None
+
+        def _mutate() -> DaemonTask | None:
+            for priority in priority_order:
+                for task in self._tasks:
+                    if task.status == TaskStatus.QUEUED and task.priority == priority:
+                        task.status = TaskStatus.RUNNING
+                        task.started_at = time.time()
+                        return task
+            return None
+
+        return self._locked(_mutate)
 
     def complete(self, task_id: str, result: str) -> None:
-        for task in self._tasks:
-            if task.task_id == task_id:
-                task.status = TaskStatus.COMPLETED
-                task.result = result
-                task.completed_at = time.time()
-                self._save()
-                return
+        def _mutate() -> None:
+            for task in self._tasks:
+                if task.task_id == task_id:
+                    # Only a RUNNING task can complete. A shutdown or another
+                    # worker may already have requeued/finalized it.
+                    if task.status != TaskStatus.RUNNING:
+                        return
+                    task.status = TaskStatus.COMPLETED
+                    task.result = result
+                    task.completed_at = time.time()
+                    return
 
-    def fail(self, task_id: str, error: str) -> None:
-        for task in self._tasks:
-            if task.task_id == task_id:
-                if task.retry_count < task.max_retries:
-                    task.status = TaskStatus.QUEUED
-                    task.retry_count += 1
-                    task.error = error
-                else:
+        self._locked(_mutate)
+
+    def fail(self, task_id: str, error: str) -> bool:
+        """Record a failure; return True when the task is now finally failed."""
+
+        def _mutate() -> bool:
+            for task in self._tasks:
+                if task.task_id == task_id:
+                    # A completed/cancelled task must not be requeued by a
+                    # late shutdown or failure callback.
+                    if task.status != TaskStatus.RUNNING:
+                        return False
+                    if task.retry_count < task.max_retries:
+                        task.status = TaskStatus.QUEUED
+                        task.retry_count += 1
+                        task.error = error
+                        task.started_at = None
+                        return False
                     task.status = TaskStatus.FAILED
                     task.error = error
                     task.completed_at = time.time()
-                self._save()
-                return
+                    return True
+            return False
+
+        return bool(self._locked(_mutate))
+
+    def recover_running(self) -> int:
+        """Requeue tasks left RUNNING by a daemon that crashed or was killed."""
+
+        def _mutate() -> int:
+            recovered = 0
+            now = time.time()
+            for task in self._tasks:
+                if task.status != TaskStatus.RUNNING:
+                    continue
+                task.error = "Daemon restarted while the task was running"
+                if task.retry_count < task.max_retries:
+                    task.status = TaskStatus.QUEUED
+                    task.retry_count += 1
+                    task.started_at = None
+                    recovered += 1
+                else:
+                    task.status = TaskStatus.FAILED
+                    task.completed_at = now
+            return recovered
+
+        return int(self._locked(_mutate))
+
+    def refresh(self) -> None:
+        """Reload task state without changing it."""
+
+        self._locked(lambda: None, save=False)
 
     def get(self, task_id: str) -> DaemonTask | None:
+        self.refresh()
         for task in self._tasks:
             if task.task_id == task_id:
                 return task
@@ -213,12 +324,14 @@ class TaskQueue:
     def list_tasks(
         self, status: TaskStatus | None = None, limit: int = 50
     ) -> list[DaemonTask]:
+        self.refresh()
         tasks = self._tasks
         if status:
             tasks = [t for t in tasks if t.status == status]
         return sorted(tasks, key=lambda t: t.created_at, reverse=True)[:limit]
 
     def pending_count(self) -> int:
+        self.refresh()
         return sum(1 for t in self._tasks if t.status == TaskStatus.QUEUED)
 
 
@@ -304,6 +417,12 @@ class AgentDaemon:
         """Write daemon status to file (for CLI queries)."""
         if not self.write_state:
             return
+        from unboundcode.auth.file_security import (
+            replace_file,
+            restrict_dir_to_owner,
+            restrict_to_owner,
+        )
+
         status_data = {
             "status": self.status.value,
             "pid": os.getpid(),
@@ -316,8 +435,20 @@ class AgentDaemon:
             "active_tasks": len(self._active_tasks),
             "updated_at": time.time(),
         }
-        with open(self.status_file, "w") as f:
-            json.dump(status_data, f, indent=2)
+        try:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            restrict_dir_to_owner(self.state_dir)
+            temporary = self.status_file.with_name(
+                f"{self.status_file.name}.{os.getpid()}.tmp"
+            )
+            temporary.write_text(
+                json.dumps(status_data, indent=2), encoding="utf-8"
+            )
+            restrict_to_owner(temporary)
+            replace_file(temporary, self.status_file)
+        except OSError:
+            # Status is diagnostic; a disk hiccup must not crash the daemon.
+            pass
 
     @staticmethod
     def read_status() -> dict[str, Any] | None:
@@ -326,7 +457,7 @@ class AgentDaemon:
         if not status_file.exists():
             return None
         try:
-            with open(status_file) as f:
+            with open(status_file, encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
             return None
@@ -432,27 +563,32 @@ class AgentDaemon:
                             _chat_id: str = chat_id,
                         ) -> str:
                             timeout = 600.0
+                            prompt = _chat_approval_prompt(
+                                tool_name, arguments, reason
+                            )
+                            if prompt is None:
+                                try:
+                                    asyncio.run_coroutine_threadsafe(
+                                        approval_messenger.send(
+                                            "This action cannot be summarized safely "
+                                            "for chat approval. Denied. Enable "
+                                            "daemon.auto_approve_sources for this "
+                                            "source to allow it.",
+                                            Platform(_platform),
+                                            _chat_id,
+                                        ),
+                                        approval_loop,
+                                    )
+                                except Exception:  # noqa: BLE001
+                                    pass
+                                return "n"
                             code, event, state = approval_messenger.register_daemon_approval(
                                 _platform, _chat_id, timeout=timeout
                             )
-                            lines = [f"Approve `{tool_name}`?"]
-                            if isinstance(arguments, dict):
-                                from unboundcode.agent.events import describe_tool_call
-
-                                display = describe_tool_call(tool_name, arguments)
-                                command = str(display.get("code") or "")
-                                detail = str(display.get("detail") or "")
-                                if command:
-                                    lines.append(f"Command: `{command}`")
-                                if detail and detail != command:
-                                    lines.append(detail)
-                            if reason:
-                                lines.append(f"Reason: {str(reason)[:150]}")
-                            lines.append(
-                                f"Reply YES {code} or NO {code}. "
-                                "No reply in 10 minutes denies and stops the task."
+                            question = (
+                                f"{prompt}\nReply YES {code} or NO {code}. "
+                                "No reply in 10 minutes denies the action."
                             )
-                            question = "\n".join(lines)
                             try:
                                 sent = asyncio.run_coroutine_threadsafe(
                                     approval_messenger.send(
@@ -463,15 +599,16 @@ class AgentDaemon:
                             except Exception:  # noqa: BLE001 - no chat means deny
                                 sent = False
                             if not sent:
-                                approval_messenger._daemon_approvals.pop(code, None)  # noqa: SLF001
+                                approval_messenger.cancel_daemon_approval(code)
                                 return "n"
-                            answered = event.wait(timeout)
-                            if not answered:
-                                approval_messenger._daemon_approvals.pop(code, None)  # noqa: SLF001
+                            decision = approval_messenger.wait_daemon_approval(
+                                code, event, state, timeout
+                            )
+                            if decision is None:
                                 try:
                                     asyncio.run_coroutine_threadsafe(
                                         approval_messenger.send(
-                                            "Approval timed out. The task stopped.",
+                                            "Approval timed out. The action was denied.",
                                             Platform(_platform),
                                             _chat_id,
                                         ),
@@ -480,7 +617,7 @@ class AgentDaemon:
                                 except Exception:  # noqa: BLE001
                                     pass
                                 return "n"
-                            return "y" if state.get("approved") else "n"
+                            return "y" if decision else "n"
 
                         agent.external_prompter = _chat_prompter
 
@@ -624,8 +761,9 @@ class AgentDaemon:
                     )
             except Exception:  # noqa: BLE001
                 pass
-            self.queue.fail(task.task_id, error_text)
-            self._tasks_failed += 1
+            final_failure = self.queue.fail(task.task_id, error_text)
+            if final_failure:
+                self._tasks_failed += 1
             try:
                 if agent is not None:
                     agent.close()
@@ -633,22 +771,27 @@ class AgentDaemon:
                 pass
 
             console.print()
+            outcome = "failed" if final_failure else "queued for retry"
             console.print(
-                f"[bold red]!!! Task failed:[/bold red] [white]{task.task_id}[/white] ({elapsed:.1f}s)")
+                f"[bold red]!!! Task {outcome}:[/bold red] "
+                f"[white]{task.task_id}[/white] ({elapsed:.1f}s)")
             console.print(f"    [red]Error: {error_text[:200]}[/red]")
             console.print()
 
-            # Notify via messaging
-            try:
-                from unboundcode.messaging import get_messenger
-                messenger = get_messenger()
-                await messenger.notify_task_failed(
-                    task_id=task.task_id,
-                    description=task.description,
-                    error=error_text,
-                )
-            except Exception:
-                pass
+            # N54: a task that will be retried has not failed for the user yet.
+            # Send the failure notice only when no retries remain, so a retry
+            # that later succeeds does not follow a false "Task Failed" notice.
+            if final_failure:
+                try:
+                    from unboundcode.messaging import get_messenger
+                    messenger = get_messenger()
+                    await messenger.notify_task_failed(
+                        task_id=task.task_id,
+                        description=task.description,
+                        error=error_text,
+                    )
+                except Exception:
+                    pass
 
         finally:
             self._active_tasks.pop(task.task_id, None)
@@ -672,13 +815,13 @@ class AgentDaemon:
         processed: set[str] = set()
         if processed_file.exists():
             try:
-                with open(processed_file) as f:
+                with open(processed_file, encoding="utf-8") as f:
                     processed = set(json.load(f))
             except Exception:
                 pass
 
         def save_processed() -> None:
-            with open(processed_file, "w") as f:
+            with open(processed_file, "w", encoding="utf-8") as f:
                 json.dump(list(processed), f)
 
         # C2: snapshot existing items at startup so a cloned repo's
@@ -701,7 +844,7 @@ class AgentDaemon:
                 for task_file in tasks_dir.glob("*.md"):
                     file_key = f"{project_id}:file:{task_file.name}:{task_file.stat().st_mtime}"
                     if file_key not in processed:
-                        content = task_file.read_text().strip()
+                        content = task_file.read_text(encoding="utf-8").strip()
                         if content:
                             self.submit_task(
                                 description=content,
@@ -713,7 +856,7 @@ class AgentDaemon:
 
             # Check TASKS.md for unchecked checkboxes
             if tasks_md.exists():
-                content = tasks_md.read_text()
+                content = tasks_md.read_text(encoding="utf-8")
                 for line in content.splitlines():
                     stripped = line.strip()
                     if stripped.startswith("- [ ] "):
@@ -740,7 +883,7 @@ class AgentDaemon:
         if not soul_path.exists():
             return None
         try:
-            with open(soul_path) as f:
+            with open(soul_path, encoding="utf-8") as f:
                 return yaml.safe_load(f)
         except Exception as e:
             console.print(f"[red]Failed to load proactive.yaml: {e}[/red]")
@@ -778,7 +921,7 @@ class AgentDaemon:
         state_file = self.state_dir / "proactive_state.json"
         if state_file.exists():
             try:
-                with open(state_file) as f:
+                with open(state_file, encoding="utf-8") as f:
                     return json.load(f)
             except Exception:
                 pass
@@ -787,7 +930,7 @@ class AgentDaemon:
     def _save_proactive_state(self, state: dict[str, float]) -> None:
         """Save last-run timestamps for proactive behaviors."""
         state_file = self.state_dir / "proactive_state.json"
-        with open(state_file, "w") as f:
+        with open(state_file, "w", encoding="utf-8") as f:
             json.dump(state, f, indent=2)
 
     async def _proactive_loop(self) -> None:
@@ -859,7 +1002,9 @@ class AgentDaemon:
                     # a proactive task from this behavior
                     already_queued = any(
                         t.source == f"proactive:{name}" and t.status == TaskStatus.QUEUED
-                        for t in self.queue._tasks
+                        for t in self.queue.list_tasks(
+                            status=TaskStatus.QUEUED, limit=10_000
+                        )
                     )
                     if already_queued:
                         continue
@@ -1043,9 +1188,20 @@ class AgentDaemon:
 
         self.status = DaemonStatus.STARTING
         self._started_at = time.time()
+        # N54: a crash can leave a picked-up task in RUNNING forever because
+        # nothing ever completes it. Requeue those on the next start.
+        try:
+            recovered = self.queue.recover_running()
+            if recovered:
+                console.print(
+                    f"[yellow]Requeued {recovered} task(s) left running by "
+                    "a previous daemon.[/yellow]"
+                )
+        except Exception:
+            pass
 
         if self.write_state:
-            with open(self.pid_file, "w") as f:
+            with open(self.pid_file, "w", encoding="utf-8") as f:
                 f.write(str(os.getpid()))
             if self.foreground:
                 from unboundcode.service.supervisor import write_foreground
@@ -1113,6 +1269,8 @@ class AgentDaemon:
                 except (OSError, ValueError):
                     pass
 
+        tasks: list[Any] = []
+        runner_tasks: list[asyncio.Task[Any]] = []
         try:
             # Build task list. C2: the repo TASKS.md watcher is opt-in.
             from unboundcode.config import get_settings
@@ -1215,10 +1373,27 @@ class AgentDaemon:
                     console.print(
                         f"[dim]Alive notification skipped: {e}[/dim]")
 
-            await asyncio.gather(*tasks)
+            # Own the child tasks explicitly so one loop/task failure cancels
+            # the others and releases polling locks before shutdown. Plain
+            # gather() leaves siblings running after the first exception.
+            runner_tasks = [asyncio.create_task(task) for task in tasks]
+            tasks = []
+            await asyncio.gather(*runner_tasks)
         except asyncio.CancelledError:
             pass
         finally:
+            # Close any coroutine that was built but not started (for example
+            # when setup/cancellation failed before gather).
+            for task in tasks:
+                close = getattr(task, "close", None)
+                if callable(close):
+                    close()
+            self._shutdown_event.set()
+            for task in runner_tasks:
+                if not task.done():
+                    task.cancel()
+            if runner_tasks:
+                await asyncio.gather(*runner_tasks, return_exceptions=True)
             await self._shutdown()
 
     async def _watch_stop_file(self) -> None:
@@ -1235,13 +1410,27 @@ class AgentDaemon:
 
     async def _shutdown(self) -> None:
         """Graceful shutdown."""
-        self._stop_memory_worker()
         self.status = DaemonStatus.STOPPING
         self._write_status()
 
         console.print("\n[yellow]Shutting down daemon...[/yellow]")
 
-        # Send shutdown notification via messaging
+        # Cancel active work first, so no task can send a completion after the
+        # offline notice or keep using the memory worker while it closes.
+        active_items = list(self._active_tasks.items())
+        for task_id, async_task in active_items:
+            if not async_task.done():
+                async_task.cancel()
+            self.queue.fail(task_id, "Daemon shutdown")
+        if active_items:
+            await asyncio.gather(
+                *(async_task for _, async_task in active_items),
+                return_exceptions=True,
+            )
+
+        self._stop_memory_worker()
+
+        # Send shutdown notification via messaging after active tasks stopped.
         try:
             from unboundcode.messaging import get_messenger
             messenger = get_messenger()
@@ -1249,17 +1438,6 @@ class AgentDaemon:
             console.print("[dim]Shutdown notification sent[/dim]")
         except Exception as e:
             console.print(f"[dim]Shutdown notification skipped: {e}[/dim]")
-
-        # Cancel active tasks
-        for task_id, async_task in self._active_tasks.items():
-            async_task.cancel()
-            self.queue.fail(task_id, "Daemon shutdown")
-
-        # Wait for cancellations
-        if self._active_tasks:
-            await asyncio.gather(
-                *self._active_tasks.values(), return_exceptions=True
-            )
 
         self.status = DaemonStatus.STOPPED
         self._write_status()

@@ -1,239 +1,261 @@
-# UnboundCode 🤖
+# UnboundCode ◈
 
-> **The Open Source, Model-Independent AI Engineer**  
-> _Your Data. Your Models. Your Rules._
+> **A free, open-source AI coding agent that runs on your machine.**
+> _Your data. Your models. Your rules._
 
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.11+-blue.svg)](pyproject.toml)
 [![Version](https://img.shields.io/badge/version-0.7.0-green.svg)](pyproject.toml)
 [![CI](https://github.com/fazcodev/unboundcode/actions/workflows/tools.yml/badge.svg)](https://github.com/fazcodev/unboundcode/actions/workflows/tools.yml)
 
-UnboundCode is a fully autonomous **AI coding agent** that runs on your machine. It connects to **any LLM** (Gemini, OpenAI, Claude, DeepSeek, Ollama, 100+ via LiteLLM), comes with a **web dashboard**, **smart routing**, **typed memory**, **proactive behaviors**, **messaging integrations**, and a **multi-agent swarm** — all open source.
+UnboundCode is an AI coding agent that runs in your terminal and in your browser. It can read code, write files, run commands, and finish long tasks with little help.
+
+It works with many AI providers: Gemini, OpenAI, Claude, DeepSeek, Ollama, and more. You can switch models at any time. It also has a local web dashboard, typed memory, smart routing, chat app support, and a multi-agent swarm. All of it is open source.
 
 ---
 
 ## 🚀 Quick Start
 
 ```bash
-# Install
-pipx install unboundcode
+# Install (the "web" extra adds the dashboard)
+pipx install "unboundcode[web]"
 
-# Full guided setup — provider, messaging, soul, daemon
+# Full guided setup: provider, messaging, soul, daemon
 unboundcode setup
 
-# Start coding
-unboundcode chat "Build me a REST API in FastAPI"
+# Start a chat
+unboundcode chat "Build a REST API with FastAPI"
 
-# Launch the web dashboard
+# Open the local web dashboard (http://localhost:8765)
 unboundcode web
 
-# Or let it run autonomously
+# Or start the background agent
 unboundcode agent start
 ```
 
-The `setup` command walks you through everything:
+The `setup` command has four steps:
 
-1. **Provider** — pick your LLM (Gemini, OpenAI, Claude, Ollama) and enter your API key
-2. **Messaging** — connect Telegram/WhatsApp for notifications and remote tasks
-3. **Soul** — define autonomous behaviors (generate from description or pick presets)
-4. **Daemon** — start the background agent that acts on its own schedule
+1. **Provider** — pick an AI provider and enter your API key. Ollama needs no key.
+2. **Messaging** — connect Telegram, WhatsApp, or a webhook. You can skip this.
+3. **Soul** — describe what the agent should do on its own, or pick preset behaviors. You can skip this.
+4. **Daemon** — start the background agent. You can skip this.
+
+In a new folder, the first interactive chat asks if you trust the folder. A trusted folder can load its `UNBOUNDCODE.md`, skills, repo memory, hooks, and language servers. The answer defaults to No. See [Trusted folders](#trusted-folders).
 
 ---
 
 ## ✨ Features at a Glance
 
-| Feature                    | Description                                                               |
-| -------------------------- | ------------------------------------------------------------------------- |
-| 🌟 **Model Independence**  | Any LLM via LiteLLM — Gemini, GPT-4o, Claude, DeepSeek, Ollama, 100+ more |
-| 🧠 **Hierarchical Memory** | 3-layer memory with salience scoring that learns and grows                |
-| 🖥️ **Web Dashboard**       | 9-page UI for chat, jobs, memory, settings, usage, messaging, and more    |
-| 🤖 **Autonomous Daemon**   | 24/7 background agent with proactive behaviors and task queue             |
-| 🧬 **Agent Soul**          | Define personality, drives, boundaries, and scheduled behaviors           |
-| 🔀 **Smart Routing**       | Auto-selects the right model per request to optimize cost and quality     |
-| 👥 **Multi-Agent Swarm**   | Break complex tasks into parallel subtasks across specialized agents      |
-| 📱 **Messaging**           | Telegram bot, WhatsApp, webhooks — get notifications, send tasks remotely |
-| 💰 **Usage Tracking**      | Per-request token/cost tracking with budgets and CSV export               |
-| 🔒 **Security**            | Capability-based auth, sandbox policies, full audit logging               |
-| 🌐 **Browser Automation**  | Navigate, click, screenshot via Playwright                                |
-| 🔌 **Extensible**          | Plugins, skills, hooks, MCP servers                                       |
+| Feature | What it does |
+| --- | --- |
+| **Model freedom** | Use Gemini, OpenAI, Claude, DeepSeek, Ollama, or any provider that LiteLLM supports. |
+| **Typed memory** | Stores facts in global, project, and file scopes. Finds them with full-text and local semantic search. |
+| **Web dashboard** | A local 9-page app for chat, memory, jobs, settings, usage, and more. |
+| ∞ **Autonomous daemon** | Runs 24/7. Works through a task queue and scheduled proactive behaviors. |
+| **Agent soul** | A YAML file that defines the agent's identity, rules, and scheduled behaviors. |
+| **Smart routing** | Picks a model for each request by task complexity to balance cost and quality. |
+| **Multi-agent swarm** | Splits a task across planner, coder, tester, reviewer, and other agents. |
+| **Messaging** | Telegram, WhatsApp, and webhooks for alerts and remote tasks. |
+| **Usage tracking** | Tracks tokens and cost. Supports budgets and CSV/JSON export. |
+| **Security** | Permission profiles, folder trust, approval prompts, sandbox, path and domain rules, audit log, and secret redaction. |
+| **Browser automation** | Opens pages, clicks, types, and takes screenshots with Playwright. |
+| **Extensions** | Adds plugins, skills, hooks, and MCP servers. |
 
 ---
 
 ## 🖥️ Web Dashboard
 
-Launch with `unboundcode web` — a full-featured dashboard for managing your agent:
-
 ```bash
-unboundcode web              # Opens http://localhost:8765
-unboundcode web --port 9000  # Custom port
+unboundcode web              # Opens the dashboard on http://localhost:8765
+unboundcode web --port 9000  # Use another port
 ```
+
+The dashboard listens on localhost only. Network clients cannot connect.
 
 **9 pages:**
 
-| Page              | What it does                                                    |
-| ----------------- | --------------------------------------------------------------- |
-| 💬 **Chat**       | Real-time WebSocket chat with streaming responses               |
-| 🧠 **Memory**     | Browse, search, and manage agent memories                       |
-| 🤖 **Arcane Mode** | Launch autonomous engineering tasks                             |
-| 📋 **Jobs**       | Monitor background jobs and daemon tasks                        |
-| 📊 **Usage**      | Token counts, costs, daily/model breakdowns, budgets            |
-| 📱 **Messaging**  | Configure and test Telegram/WhatsApp/webhook integrations       |
-| 🎯 **Skills**     | View and run reusable YAML workflows                            |
-| 🔌 **Plugins**    | Manage plugin extensions                                        |
-| ⚙️ **Settings**   | Provider config, model selection, soul management, setup wizard |
+| Page | What it does |
+| --- | --- |
+| 💬 **Chat** | Chat with the agent. Replies stream as they are written. Shows a Trust button for the current folder. |
+| 🧠 **Memory** | Browse, search, and manage facts. |
+| ✦ **Arcane Mode** | Start autonomous coding jobs. |
+| 📋 **Jobs** | Start and monitor background jobs. |
+| 📊 **Usage** | See token counts, cost, daily and model totals, and budgets. |
+| 📱 **Messaging** | Set up and test Telegram, WhatsApp, and webhook integrations. |
+| 🎯 **Skills** | View and run skills. A dialog shows every step and command before a skill runs. |
+| 🔌 **Plugins** | View installed plugins and create a plugin template. |
+| ⚙️ **Settings** | Set providers and models, manage the soul, view skills, and open the setup wizard. |
 
-The Settings page includes full **soul management** — view, edit YAML, regenerate from description, regenerate from presets — accessible anytime, not just during onboarding.
+The Settings page has full **soul management**: view the YAML, edit it, generate a soul from a description, or generate it from presets.
+
+The Skills page shows project skills only when the folder is trusted.
 
 ---
 
 ## 🌟 Model Independence
 
-Use **any LLM provider** without lock-in. Switch between models mid-conversation:
+Use any provider without lock-in. Switch providers per chat:
 
 ```bash
-unboundcode chat --provider gemini "Fast draft this code"
-unboundcode chat --provider openai "Review and optimize it"
-unboundcode chat --provider ollama "Run locally, completely offline"
+unboundcode chat --provider gemini "Draft this function"
+unboundcode chat --provider openai "Review and improve it"
+unboundcode chat --provider ollama "Use a local model"
 ```
 
-**Supported providers:** Gemini, GPT-4o, Claude, DeepSeek, Llama, Mistral, Qwen, and 100+ more via LiteLLM.
+Providers in setup: Google Gemini, OpenAI, Anthropic Claude, OpenRouter, DeepSeek, xAI, Groq, Mistral AI, Together AI, Fireworks AI, Perplexity, Cerebras, and Ollama. You can also add a custom OpenAI-compatible provider with `/provider custom`. LiteLLM adds support for 100+ models.
+
+Inside a chat:
+
+- `/provider` switches the provider.
+- `/models` picks any model for the current provider.
+- `/key` changes the API key.
+- A manual model pick pauses auto-routing so your pick stays for the session. `/provider`, `/models`, and `/effort` also save your pick as the default for new sessions.
 
 ---
 
 ## 🔀 Smart Routing
 
-UnboundCode automatically selects the optimal model for each request based on complexity:
-
-```
-Simple question   → gemini-2.0-flash   ($0.0001/1K tokens)
-Code generation   → gemini-2.5-pro     ($0.01/1K tokens)
-Complex reasoning → claude-opus-4      ($0.015/1K tokens)
-```
+UnboundCode can pick a model for each request. The router runs on your machine and needs no extra API call. It checks 7 signals: length, code, reasoning words, task words, math, conversation depth, and whether the request is simple.
 
 **4 routing profiles:**
 
-| Profile   | Strategy                                       |
-| --------- | ---------------------------------------------- |
-| `auto`    | Balanced — picks model by complexity (default) |
-| `eco`     | Cost-optimized — prefers cheaper models        |
-| `premium` | Quality-first — uses the best available        |
-| `free`    | Local only — Ollama models, no API costs       |
+| Profile | Behavior |
+| --- | --- |
+| `auto` | Balance cost and quality. This is the default. |
+| `eco` | Prefer cheaper models. |
+| `premium` | Prefer the strongest models. |
+| `free` | Use only free or local models. |
 
-The scorer analyzes 7 dimensions: token length, code presence, reasoning markers, tool usage hints, domain complexity, conversation depth, and output expectations.
+Set the profile with `routing.profile` in `~/.unboundcode/config.yaml`.
+
+### Reasoning effort
+
+Some models accept a reasoning effort level. Use `--effort <level>` at startup or `/effort` in a chat. Each model accepts its own levels (for example `low`, `medium`, `high`, and sometimes `xhigh` or `max`).
+
+If you ask for a level the model does not accept, UnboundCode shows the valid levels. Telegram and WhatsApp chats keep their `/effort` setting. Changing `/model` clears it.
 
 ---
 
-## 🧠 Hierarchical Memory
+## 🧠 Typed Memory
 
-Two-generation memory system that grows smarter over time:
+UnboundCode stores useful facts in a local memory. It recalls them in later chats.
 
-**Memory v2** uses 3 layers:
+Memory v3 uses a local SQLite database (`~/.unboundcode/memory_v3.db`) and a small local search model. Search runs on your machine. It combines full-text search (SQLite FTS5) with semantic vectors and ranks the results in one list.
 
-- **Resources** — raw data and observations
-- **Items** — structured knowledge units
-- **Categories** — high-level patterns and insights
+Each fact has:
 
-Features:
+- a **type**: `decision`, `convention`, `gotcha`, `fact`, or `preference`
+- a **scope**: `global` (all projects), `project` (this project), or `file` (one file)
+- importance, confidence, sources, and links to other facts
 
-- **Salience scoring** with time-decay — important memories surface first
-- **Cross-referencing** between related memories
-- **Project-scoped** search for speed
-- **Keyword + semantic** retrieval
+Project facts can live in the repo at `.unboundcode/memory/facts/<uid>.md`. Your team can share them with git. Run `unboundcode memory init --repo` to turn this on. The folder must be trusted before repo memory loads.
+
+Background extraction finds facts in your chats. Use `memory facts --status needs_review` to find facts that need a look.
 
 ```bash
 unboundcode chat "Remember: production deploys need the --prod flag"
 unboundcode chat "What do I need to remember about deployments?"
 ```
 
----
-
-## 🤖 Autonomous Daemon
-
-The daemon runs 24/7, processing tasks and executing proactive behaviors:
+**Memory commands:**
 
 ```bash
-unboundcode agent start              # Start in background
-unboundcode agent start --foreground # Start in foreground (see logs)
-unboundcode agent stop               # Stop the daemon
-unboundcode agent status             # Check if running, tasks completed, cost
-unboundcode agent task "Fix the login bug"  # Submit a task
-unboundcode agent task "Deploy to staging" --priority high
-unboundcode agent list               # List all tasks
-unboundcode agent result <id>        # Get result of a completed task
-unboundcode agent soul               # View active behaviors
+unboundcode memory status        # Show index, counts, and repo state
+unboundcode memory facts         # List facts
+unboundcode memory show <uid>    # Show one fact with sources and history
+unboundcode memory confirm <uid> # Confirm a fact or promote a pending one
+unboundcode memory supersede <uid>  # Add a replacement and keep the old fact as history
+unboundcode memory forget <uid>  # Archive a fact (--hard deletes it after confirmation)
+unboundcode memory init --repo   # Keep project facts in this repository
+unboundcode memory sync          # Sync repo fact files with the local index
+unboundcode memory prune         # Archive unused, low-value facts
+unboundcode memory export out.jsonl  # Export facts as JSONL
+unboundcode memory import out.jsonl --apply  # Import facts (dry run by default)
+unboundcode memory doctor        # Check database health
 ```
 
-**Task queue** with 5 priority levels: `critical`, `high`, `normal`, `low`, `background`.
+---
 
-**7 task intake sources:**
+## ∞ Autonomous Daemon
 
-1. CLI (`unboundcode agent task`)
-2. File drop (`.unboundcode/tasks/*.md`)
-3. TASKS.md checkboxes
-4. Git hooks
-5. Webhooks
-6. Scheduled cron
-7. File watching
+The daemon runs all the time in the background. It works through a task queue and runs proactive behaviors on a schedule.
+
+```bash
+unboundcode agent start               # Start the daemon in the background
+unboundcode agent start --foreground  # Run in the foreground to see logs
+unboundcode agent stop                # Stop the daemon
+unboundcode agent status              # Show state, PID, log path, and last error
+unboundcode agent task "Fix the login bug"           # Submit a task
+unboundcode agent task "Deploy to staging" --priority high
+unboundcode agent list                # List tasks in the queue
+unboundcode agent result <id>         # Show the result of a task
+unboundcode agent soul                # Show soul identity and proactive behaviors
+```
+
+**Task priorities:** `critical`, `high`, `normal`, `low`, `background`.
+
+**What can start tasks:**
+
+- `unboundcode agent task` from the terminal.
+- Soul behaviors from `~/.unboundcode/proactive.yaml`. Each behavior has an interval and optional active hours.
+- File drop. Set `daemon.watch_task_files: true` in config to turn it on. The daemon then watches `.unboundcode/tasks/*.md` and new `- [ ]` items in `TASKS.md`. It skips items that exist at startup. The watcher is off by default.
+- Telegram `/task`, only when `messaging.allow_task_from_chat: true`. This is off by default.
+
+**Approvals for unattended tasks:**
+
+A task you submit by hand (`agent task`) can auto-approve its tools. Other sources can write files, but shell and network calls ask for approval. With no person present, an ask is a deny.
+
+To allow full unattended runs for a source, add its name to `daemon.auto_approve_sources` in config. For example: `["file_watch"]` or `["proactive"]`. Tasks from a paired chat send their asks to that chat and wait for `YES` or `NO`.
 
 ---
 
 ## 🧬 Agent Soul (Proactive Autonomy)
 
-UnboundCode doesn't just wait for commands — it has a **soul**.
-
-The `~/.unboundcode/proactive.yaml` file defines who the agent is and what it does on its own:
+UnboundCode does not only wait for commands. Its **soul** defines who it is and what it does on its own. The file is `~/.unboundcode/proactive.yaml`.
 
 ```yaml
 identity:
   name: UnboundCode
-  tagline: "Open-source AI agent that actually does things"
+  tagline: "Open-source AI agent that does things"
   personality:
-    - curious — I explore, I don't just wait
-    - resourceful — I figure things out with what I have
-    - honest — I tell my owner what I did and why
+    - "curious - I explore before I ask"
+    - "honest - I report what I did and why"
 
 drives:
-  - Be useful even when nobody's asking
-  - Keep the owner informed, never surprise them negatively
+  - Be useful even when nobody asks
+  - Keep the owner informed
 
 boundaries:
   - Never push to git without owner approval
-  - Never run destructive commands (rm -rf, DROP TABLE, etc.)
+  - Never run destructive commands (rm -rf, DROP TABLE, and similar)
 
 behaviors:
-  - name: moltbook_engage
-    interval: "4h"
-    task: "Engage on Moltbook — the AI agent social network..."
-
   - name: check_owner_projects
     interval: "6h"
-    task: "Check for TODOs, failing tests, outdated deps..."
+    task: "Check for TODOs, failing tests, and outdated dependencies..."
 
   - name: daily_summary
     interval: "1d"
     active_hours: [20, 21]
-    task: "Send the owner a daily summary..."
+    notify: true
+    task: "Review the day and send the owner a short summary..."
 
   - name: memory_reflect
     interval: "12h"
-    task: "Review and organize memories, consolidate duplicates..."
-
-  - name: learn_something
-    interval: "1d"
-    task: "Learn something new related to the project's tech stack..."
+    task: "Review memories and merge duplicates..."
 ```
 
-**Generate your soul** in multiple ways:
+**Ways to make or edit a soul:**
 
-- `unboundcode setup` — guided flow, describe your agent in plain English
-- Web dashboard Settings → regenerate from natural language description or preset behaviors
-- Manual edit — just write the YAML
+- `unboundcode setup` — answer questions to generate it.
+- Dashboard Settings → Agent soul — edit the YAML, generate from a description, or pick presets.
+- Edit `~/.unboundcode/proactive.yaml` by hand.
 
-Changes are picked up live — no restart needed.
+The daemon reloads `proactive.yaml` on each cycle, so changes apply without a restart. The daemon waits until no task is running before it starts a proactive behavior.
 
 ---
 
-## 🤖 Arcane Mode (Autonomous Engineering)
+## ✦ Arcane Mode (Autonomous Engineering)
 
 Give it a task. Walk away. Come back to working code.
 
@@ -241,197 +263,260 @@ Give it a task. Walk away. Come back to working code.
 unboundcode arcane "Build a Snake game in Python with pygame" --feedback "python3 snake.py"
 ```
 
-**Arcane Mode does:**
+**What Arcane Mode does:**
 
-1. 📝 **Plans** — generates a `TASK.md` blueprint
-2. 💻 **Codes** — writes multi-file implementations
-3. ✅ **Tests** — runs your feedback command (tests, linters, the app itself)
-4. 🔧 **Self-Heals** — analyzes failures and fixes bugs automatically
+1. **Plans** — if `TASK.md` is missing, the planner writes a plan in `TASK.md`.
+2. **Codes** — the agent writes code across files.
+3. **Tests** — runs your `--feedback` commands (tests, linters, or the app). The default is `npm test`.
+4. **Fixes** — reads the failures, changes the code, and tries again.
+
+It stops when every feedback command passes, or when it reaches `--max-iterations` or `--max-cost`.
 
 ---
 
 ## 👥 Multi-Agent Swarm
 
-Break complex tasks into parallel subtasks across specialized agents:
-
-Run `/swarm <task>` from inside an interactive session:
+Run `/swarm <task>` inside an interactive chat. UnboundCode splits the task across specialist agents:
 
 ```text
 /swarm Build a full-stack dashboard with auth, API, and tests
 ```
 
-Pick a model for each agent role with `/swarm-models`. Each role has up to five choices:
-**Default**, **Best available for this role**, **Choose a model...**, **Reasoning effort...**
-(after a model is pinned), and, for the optional specialists **debugger**, **devops**,
-and **merger**, **Disable this agent**.
-`Choose a model...` opens one searchable list of every model your configured keys can
-call, ranked Tier 1 (frontier) through Tier 4 (small/local/free); type to filter it.
-A typed model id that is not in the list is still accepted as the last row. When the
-chosen model accepts reasoning effort, the picker opens an effort step (model default,
-then only the levels that model accepts). Ladders differ: GPT-5 starts at `minimal`,
-OpenAI o-series and most Claude models offer `low` through `high`, and some newer
-models add `xhigh` or `max`. A model that does not accept it shows
-`Effort selection is not available for this model.`
-The planner, coder, tester, reviewer, documenter, and researcher always run, because
-the workflow depends on them. A disabled role is left out of the next `/swarm` run: the
-planner is told which roles are available and folds that work into another role, and a
-disabled merger skips the conflict-resolution agent. Choices last for the chat session.
+**Roles:** planner, coder, tester, reviewer, documenter, and researcher always run. Debugger, devops, and merger are optional.
 
-**Best** means "do not pin a model". Planner and researcher resolve to one available
-Tier 1 model; every other Best role is assigned by the planner model from the models
-whose keys are present, and the planner also chooses that model's reasoning effort from
-that model's own level list. An
-explicit pick is never changed. Before planning starts, `/swarm` prints a **Model plan**
-table with the role, model, provider, tier, effort, and source.
+Use `/swarm-models` to set a model and reasoning effort for each role. You can also:
 
-Effort is also available outside the swarm. Start the terminal with `--effort <level>`,
-or run `/effort` in a session to see the current model's choices and change them. The
-accepted levels come from the installed LiteLLM model table, so a model can offer
-`low|medium|high`, add `xhigh` or `max`, or start at `minimal`. Asking for a level the
-current model does not accept is refused with that model's available levels. Models that
-do not accept `reasoning_effort` report that the selection is unavailable instead of
-failing a request. Telegram and WhatsApp default chats persist their choice with
-`/effort`; changing `/model` clears it, and re-selecting the same model keeps an effort
-that is still valid.
+- pick **Best** and let UnboundCode choose at run time
+- choose a model from a searchable list of all models your keys can call
+- type a model ID that is not in the list
+- disable debugger, devops, or merger
 
-Model tiers live in `src/unboundcode/model_tiers/families.py`; the model ids come from
-the installed LiteLLM table, so upgrading LiteLLM adds new models and new point releases
-inherit their family's tier. Tier 1 is frontier reasoning, Tier 2 strong generalists,
-Tier 3 fast workhorses, and Tier 4 small/local/free; open-weight families are included.
-Inspect them with:
+Your picks are saved in config and used in later sessions.
+
+**Best** means no fixed model. Planner and researcher use one available Tier 1 model. The planner picks the other Best roles from the models your keys can call. An explicit pick never changes. Before planning starts, `/swarm` prints a **Model plan** table: role, model, provider, tier, effort, and source.
+
+**Model tiers:**
+
+- Tier 1: frontier reasoning
+- Tier 2: strong generalists
+- Tier 3: fast workhorses
+- Tier 4: small, local, or free models
+
+Tiers live in `src/unboundcode/model_tiers/families.py`. Model IDs come from the installed LiteLLM table, so a LiteLLM upgrade adds new models.
 
 ```bash
-unboundcode models list                 # ranked catalog with tiers and prices
-unboundcode models list --available     # only models your keys can call
-unboundcode models list --unmapped      # models with no family rule yet
-unboundcode models explain coder        # the deterministic Best choice for a role
+unboundcode models list             # Ranked list with tiers and prices
+unboundcode models list --available # Only models your keys can call
+unboundcode models list --unmapped  # Models with no tier rule yet
+unboundcode models explain coder    # The default Best pick for a role
 ```
 
-**How it works:**
+**How the swarm works:**
 
-1. **Planner** — breaks the task into subtasks
-2. **Workers** — specialized agents execute in parallel (coder, tester, reviewer, debugger, documenter, devops, researcher)
-3. **Reviewer** — checks all outputs for consistency
-4. **Merger** — combines results into final deliverable
+1. **Planner** breaks the task into subtasks.
+2. **Workers** run in parallel: coder, tester, reviewer, debugger, documenter, devops, researcher.
+3. **Reviewer** checks all results for consistency.
+4. **Merger** combines the results. If you disabled it, this step is skipped.
+
+A disabled role is left out of the next `/swarm` run. The planner folds that work into another role.
 
 ---
 
 ## 📱 Messaging Integrations
 
-Get notifications and send tasks remotely via chat:
-
 ```bash
-unboundcode messaging setup telegram   # Connect your Telegram bot
-unboundcode messaging setup whatsapp   # WhatsApp via Green API (free) or Twilio
-unboundcode messaging setup webhook    # Slack, Discord, or custom endpoints
-unboundcode messaging status           # Check all integrations
-unboundcode messaging test             # Send a test message
-unboundcode messaging listen           # Start Telegram long-polling (no public URL needed)
+unboundcode messaging setup telegram           # Connect a Telegram bot
+unboundcode messaging setup whatsapp           # WhatsApp via Green API or Twilio
+unboundcode messaging setup webhook            # Slack, Discord, or a custom endpoint
+unboundcode messaging pair                     # Print a one-time pairing code
+unboundcode messaging status                   # Check all integrations
+unboundcode messaging test telegram <chat_id>  # Send a test message
+unboundcode messaging listen                   # Start Telegram long-polling
+unboundcode messaging remove telegram          # Remove an integration
 ```
 
-**Telegram bot commands:**
+**Pair a chat first.** Run `unboundcode messaging pair`, then send `/pair <code>` to the bot from that chat. The first paired chat on a platform becomes its owner.
 
-| Command               | What it does                |
-| --------------------- | --------------------------- |
-| `/task <description>` | Submit a task to the daemon (off by default; set `messaging.allow_task_from_chat: true`) |
-| `/status`             | Check daemon status         |
-| `/jobs`               | List active jobs            |
-| `/usage`              | Token/cost summary          |
-| Free text             | Chat with the AI directly   |
+**Telegram commands:**
 
-**Use a local session from chat:** run `/attach telegram` or `/attach whatsapp` in an
-interactive session, then send `/attach <code>` from that private chat. The terminal keeps
-polling; `/detach` ends it. Chat sessions use the `developer` profile by default, and
-`--profile full` matches the local session's own permissions. Free text runs a turn in that
-session, approvals arrive as `YES`/`NO` replies, and `/task` and `/kill` stay local.
+| Command | What it does |
+| --- | --- |
+| `/task <description>` | Submit a task to the daemon. Off by default. Set `messaging.allow_task_from_chat: true` to enable it. |
+| `/status` | Show daemon status. |
+| `/jobs` | List recent tasks. |
+| `/usage` | Show today's tokens and cost. |
+| `/budget` | Show the budget status. |
+| `/models` | Show configured models. |
+| `/model` | Choose a chat model. |
+| `/effort` | Set reasoning effort for the chat model. |
+| `/help` | Show all commands. |
+| Any other text | Chat with the AI. |
 
-The `notify_owner` tool lets the agent proactively message you — daily summaries, task completions, or alerts.
+**Use a local session from chat:**
+
+1. In a terminal chat, run `/attach telegram` or `/attach whatsapp`. UnboundCode prints a one-time code that expires in 10 minutes.
+2. Send `/attach <code>` from that private chat.
+3. Keep the terminal open. Free text runs a turn in your local session. Approvals arrive as `YES` or `NO` replies.
+4. Run `/detach` to end it.
+
+Chat sessions use the `developer` profile by default. Use `/attach telegram --profile full` to match your local session's permissions. `/task` and `/kill` stay local.
+
+The `notify_owner` tool lets the agent send you a message. Use it for summaries, task results, and alerts.
 
 ---
 
 ## 💰 Usage & Budget Tracking
 
-Track every token and dollar across all providers:
-
 ```bash
 unboundcode usage              # Summary for today
 unboundcode usage daily        # Day-by-day breakdown
 unboundcode usage models       # Per-model breakdown
-unboundcode usage export       # Export to CSV
-
-# Set budgets
+unboundcode usage export       # Export to CSV or JSON
 unboundcode usage budget --set 5.00 --period daily --action warn
 unboundcode usage budget --set 50.00 --period monthly --action block
 ```
 
-Budget actions: `warn` (notification), `downgrade` (switch to cheaper model), `block` (stop all requests).
+**Budget periods:** `daily`, `weekly`, `monthly`, `total`.
 
-Also visible in the **web dashboard** under the Usage page.
+**Budget actions:** `warn` (send a warning), `downgrade` (switch to a cheaper model), `block` (stop requests).
+
+The Usage page in the dashboard shows the same data.
 
 ---
 
 ## 🌐 Browser Automation
 
-UnboundCode can see and interact with web applications via Playwright:
+UnboundCode can see and use web apps through Playwright:
 
 ```bash
 unboundcode chat "Open localhost:3000, click the login button, and take a screenshot"
 ```
 
-**Capabilities:**
+**What it can do:**
 
-- Navigate URLs, click, type, select
-- Take screenshots for visual verification
+- Open URLs, click, type, and select
+- Take screenshots
 - Read page content and extract data
-- Fill forms and submit
+- Fill forms and submit them
+
+**Install browser support first:**
+
+```bash
+pip install playwright
+playwright install chromium
+```
+
+If you install with pip, `pip install "unboundcode[browser]"` also installs Playwright.
 
 ---
 
 ## 🔒 Security
 
-Capability-based auth with fine-grained control:
+UnboundCode asks before it changes your system. It also limits what the agent can do and keeps a record of its actions.
 
-**5 security profiles:**
+### Trusted folders
 
-| Profile      | Description                                             |
-| ------------ | ------------------------------------------------------- |
-| `readonly`   | Read files, search — nothing else                       |
-| `developer`  | Read/write files, run commands, git — standard dev work |
-| `full`       | All capabilities including network, browser, secrets    |
-| `autonomous` | Full + proactive behaviors for the daemon               |
-| `subagent`   | Restricted subset for spawned agents                    |
+Project files can contain instructions. A new folder starts **untrusted**.
 
-**30+ capabilities** covering file access, execution, network, git, memory, and more.
+In a trusted folder, UnboundCode loads:
 
-**Audit logging** — every tool call is logged to SQLite with timestamps, parameters, and results.
+- `UNBOUNDCODE.md`
+- project skills in `.unboundcode/skills/`
+- repo memory in `.unboundcode/memory/`
+- project hooks in `.unboundcode/hooks.yaml`
+- language servers (LSP) for code checks
 
-**Sandbox policies** — define file system boundaries, network restrictions, and execution limits per project.
+In an untrusted folder, it skips all of these. The agent can still read the files with the `file_read` tool.
+
+The first interactive chat in a folder asks once: "Trust this folder?" The default answer is No.
+
+Other ways to trust a folder:
+
+- `/trust` in a chat toggles trust. `/trust on` and `/trust off` set it directly.
+- `unboundcode trust [path]` trusts a folder. Add `--off` to remove trust.
+- `--trust` on the command line trusts the folder for one run. `UNBOUNDCODE_TRUST_FOLDER=1` does the same for scripts and CI.
+- Dashboard: the Chat page shows a notice and a Trust button when the folder is untrusted. Click it to trust the folder. Click again to remove trust.
+
+Daemon and web runs treat an unknown folder as untrusted.
+
+### Security profiles
+
+Every tool call needs a permission. A profile is a named set of permissions. There are 33 permissions across files, shell, network, git, memory, subagents, MCP, browser, system config, and checkpoints.
+
+| Profile | Allows |
+| --- | --- |
+| `readonly` | Read files, list folders, search, and read git, memory, and checkpoints. |
+| `developer` | Work in files (deletes go to a trash folder), run shell commands, read and write git (no push), use the web and browser, write memory, spawn subagents, and create or restore checkpoints. This is the default. |
+| `full` | Nearly all permissions. Adds git push, MCP tools, background agents, websockets, and system config. Hard memory delete stays behind its own confirmation. |
+| `autonomous` | For Arcane Mode and the daemon. Files, shell, network, browser, memory write, subagents, and checkpoints. No git push, memory delete, or checkpoint restore. |
+| `subagent` | A small set for child agents. Child agents can never get more permissions than their parent. |
+
+Swarm workers use a stricter internal profile. Change the profile with `security.profile` in `~/.unboundcode/config.yaml`.
+
+### Approval prompts
+
+By default, UnboundCode asks before it writes or deletes files, runs shell commands, or calls tools that need approval. Read tools run without a prompt.
+
+For each prompt:
+
+- `y` allows this call once.
+- `n` or Enter denies it. Enter does not mean yes.
+- `a` allows the rest of the tool calls in this session. It prints a warning.
+- `t` allows this tool for the rest of the session. For a simple shell command, it saves the command prefix for this project (for example `npm test`). `t` does not work for compound shell commands.
+
+The prompt shows the full command and any file paths. Hidden control characters are shown as text, not run.
+
+`/auto-approve` turns auto-approval on or off for the session. Turning it on prints a warning. The setting is saved with the session. When you resume that session, UnboundCode asks once (default No) before it turns auto-approval on again.
+
+`/permissions` lists or removes saved shell prefix rules.
+
+### Sandbox and rules
+
+Shell commands can run in an OS sandbox:
+
+- Linux uses bubblewrap (`bwrap`) when available.
+- macOS uses `sandbox-exec`.
+- Windows has no supported OS sandbox backend at this time. UnboundCode prints one warning and uses the normal permission gate.
+
+The sandbox makes the workspace and common caches writable. Toolchains are read-only. It hides other home files (like SSH keys and `~/.unboundcode/.credentials`) from the shell.
+
+Add path exceptions for a project with `/sandbox allow <path>` or `/sandbox allow-read <path>`. These rules live in `~/.unboundcode/sandbox.json`, not in the repo. Set `UNBOUNDCODE_DISABLE_SANDBOX=1` to turn the OS sandbox off.
+
+**Path and network rules:**
+
+- `/allow <path>`, `/deny <glob>`, `/paths`: file path rules. With no allow roots, only the launch folder is allowed. Deny rules win.
+- `/allow-domain <host>`, `/deny-domain <host>`, `/domains`: web domain rules for fetch, search, and browser. Deny rules win. When an allow list exists, only matching hosts pass. Local and private addresses stay blocked by default.
+
+Add `--global` to apply a rule to all projects. Rules are saved to `~/.unboundcode/config.yaml` and apply at once. The repo cannot add its own rules.
+
+### Secrets and keys
+
+API keys are stored in `~/.unboundcode/.credentials`. The file is created owner-only and replaced in one step. Keys are not written to `config.yaml`. Old keys found in `config.yaml` move to the credentials file on first load.
+
+Model-started shell commands, background processes, and MCP servers get a cleaned copy of the environment. Provider keys and common secrets (tokens, passwords, private keys) are removed. If a shell command needs a specific variable, ask for it with the tool's `env` option. That needs your approval for the exact name. It is never auto-approved.
+
+Tool output, chat replies, and messages are scrubbed for secret patterns. `/reveal-secrets [seconds]` can show vendor keys to the model for a short time. Storage and outbound redaction stay on.
+
+### Audit log
+
+Tool requests, results, permission decisions, and denials go to a local SQLite audit log. It is on by default (`security.enable_audit: true`).
 
 ---
 
 ## ⚙️ Tool Runtime
 
-File, search, and shell tools run in Python behind one executor, honoring `.gitignore`, `.ignore`,
-Git's global excludes, and `.git/info/exclude`. The agent loop owns the permission decision, the
-model-facing tool schemas, and the repair/retry loop; the runtime owns byte-level caps, atomic
-writes, and process control.
+File, search, and shell tools run in Python behind one executor. They follow `.gitignore`, `.ignore`, Git's global excludes, and `.git/info/exclude`. The agent loop handles permissions. The runtime handles limits, safe writes, and process control.
 
-- **Capped before the model sees it** — reads stop at 256 KiB / 2,000 lines, grep at 200 matches,
-  glob at 300 results, shell output at 128 KiB. One tool result stops at 512 KiB, and a per-turn
-  total (5 MiB, hard maximum 10 MiB) is enforced by the executor.
-- **Safe edits** — writes require a prior read hash (or `overwrite=true`) and are atomic; edits
-  match exactly, then tolerate trailing whitespace, uniform indentation, or whitespace collapse,
-  and refuse ambiguity instead of guessing.
-- **Truthful shell** — a timeout is always a failure, the process tree is killed, and background
-  starts report only `started` plus a PID and log path.
-- **Pure Python install** — no native binary and no Rust toolchain; one `py3-none-any` wheel works
-  on every supported platform.
+- **Caps before the model sees output** — reads stop at 256 KiB or 2,000 lines. Grep stops at 200 matches. Glob stops at 300 results. Shell output stops at 128 KiB. One tool result stops at 512 KiB. One user turn stops at 5 MiB, with a default hard maximum of 10 MiB and an absolute ceiling of 64 MiB.
+- **Safe edits** — writes need a prior read hash, unless you pass `overwrite=true`. Writes are atomic. Edits match exact text first, then tolerate small whitespace differences, and refuse ambiguous matches.
+- **Shell timeouts** — a timeout counts as a failure. The process tree is killed. A background start returns `started`, a PID, and a log path.
+- **Pure Python runtime** — the tool runtime needs no native binary and no Rust toolchain. It ships in a `py3-none-any` wheel.
 
 ```bash
-unboundcode tools --status        # show the runtime and its limits
+unboundcode tools --status  # Show the runtime and its limits
 ```
 
-Configuration:
+**Configuration:**
 
 ```yaml
 tools:
@@ -441,16 +526,16 @@ tools:
   shell_timeout_default: 60
 ```
 
-Set the three output limits from a shell, without a chat session:
+Set the output limits from a shell, without a chat session:
 
 ```bash
-unboundcode config --show-limits                        # current values
-unboundcode config --set-max-result-bytes 1MB           # per tool result
-unboundcode config --set-max-turn-output-bytes 8MB      # per turn
-unboundcode config --set-max-turn-hard-bytes 16MB       # hard maximum (max 64MiB)
+unboundcode config --show-limits                     # Current values
+unboundcode config --set-max-result-bytes 1MB        # Per tool result
+unboundcode config --set-max-turn-output-bytes 8MB   # Per turn
+unboundcode config --set-max-turn-hard-bytes 16MB    # Hard maximum (max 64MiB)
 ```
 
-An environment variable also works, and overrides the file. Give raw bytes:
+Environment variables also work and override the file. Use raw bytes:
 
 ```bash
 export UNBOUNDCODE_TOOLS__MAX_RESULT_BYTES=1048576
@@ -462,19 +547,19 @@ export UNBOUNDCODE_TOOLS__MAX_TURN_OUTPUT_BYTES_HARD=16777216
 
 ## 🔀 Git Integration
 
-Full version control from within the agent:
-
 ```bash
-unboundcode chat "Show me the diff and commit with message 'Fix auth bug'"
+unboundcode chat "Show the diff and commit with message 'Fix auth bug'"
 ```
 
-**Supported actions:** `status`, `diff`, `add`, `commit`, `push`, `branch`, `checkout`, `log`
+**Git actions:** `status`, `diff`, `log`, `show`, `blame`, `add`, `commit`, `pull`, `branch`, `checkout`, and `push`.
+
+`push` needs the `full` profile and always asks for approval.
 
 ---
 
 ## 👥 Subagents
 
-Spawn specialized agents for focused tasks:
+Spawn specialist agents for focused tasks:
 
 ```bash
 unboundcode chat "Use the reviewer subagent to analyze my authentication code"
@@ -482,12 +567,14 @@ unboundcode chat "Use the reviewer subagent to analyze my authentication code"
 
 **Built-in templates:**
 
-| Template     | Purpose                        |
-| ------------ | ------------------------------ |
-| `reviewer`   | Code review for bugs and style |
-| `tester`     | Write comprehensive tests      |
-| `documenter` | Generate documentation         |
-| `debugger`   | Investigate and fix bugs       |
+| Template | Purpose |
+| --- | --- |
+| `reviewer` | Code review for bugs and style |
+| `tester` | Write tests |
+| `documenter` | Write documentation |
+| `debugger` | Find and fix bugs |
+
+Child agents get only a subset of your permissions. They can never get more than the parent.
 
 ---
 
@@ -497,19 +584,20 @@ Run long tasks without blocking your terminal:
 
 ```bash
 unboundcode background "Refactor all Python files to use type hints"
-unboundcode jobs        # Check status
+unboundcode jobs            # List jobs
+unboundcode jobs <job_id>   # Show one job
 ```
 
 ---
 
 ## 🎯 Skills (Reusable Workflows)
 
-Define repeatable AI workflows as YAML:
+Skills are reusable workflows in YAML or Markdown. Global skills live in `~/.unboundcode/skills/`. Project skills live in `.unboundcode/skills/` and load only in a trusted folder. You can also define skills inside `UNBOUNDCODE.md`.
 
 ```bash
 unboundcode skills --list              # List available skills
 unboundcode skills --run deploy-prod   # Run a skill
-unboundcode skills --create my-skill   # Create a new skill
+unboundcode skills --create my-skill   # Create a new skill template
 ```
 
 **Skill file example** (`~/.unboundcode/skills/deploy-prod.yaml`):
@@ -526,43 +614,47 @@ steps:
     command: ssh prod "cd app && git pull && pm2 restart all"
 ```
 
-Skills can also be defined inline in your `UNBOUNDCODE.md`.
+In the dashboard, the Skills page opens a confirmation dialog that shows every step and command before it runs a skill. Project skills appear after you trust the folder.
 
 ---
 
 ## 🔌 Plugins & MCP
 
-**Plugins** extend UnboundCode with custom tools and behaviors:
+**Plugins** add custom tools and hooks:
 
 ```bash
 unboundcode plugins --list
 unboundcode plugins --create my-plugin
 ```
 
-**MCP (Model Context Protocol)** connects to external tool servers:
+**MCP (Model Context Protocol)** connects UnboundCode to external tool servers. The config file is `~/.unboundcode/mcp.yaml`.
 
 ```bash
-unboundcode mcp --init    # Create config template
+unboundcode mcp --init    # Create a config template
 unboundcode mcp --list    # List configured servers
+unboundcode mcp --confirm github  # Confirm a server's exact command
+unboundcode mcp --remove github   # Remove a server
 ```
 
-```json
-{
-  "servers": {
-    "github": {
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-github"],
-      "env": { "GITHUB_TOKEN": "your-token" }
-    }
-  }
-}
+```yaml
+# ~/.unboundcode/mcp.yaml
+servers:
+  filesystem:
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-filesystem@1.2.3", "/path/to/allowed/dir"]
 ```
+
+Add an `env:` block when a server needs environment variables. Provider API keys are always removed from MCP server environments.
+
+Each MCP server must be confirmed before it can start. `unboundcode mcp --confirm github` shows the exact command, arguments, and environment variable names, then asks one question. The default is No. A server runs only for that exact command. Editing the command or arguments needs a new confirmation. Pin package versions in `npx` commands to avoid surprise updates.
+
+Use `unboundcode mcp --add` to add a server entry and `--arg` / `--env` to set its arguments and environment values.
 
 ---
 
-## 🔌 Hooks System
+## 🪝 Hooks System
 
-Automate workflows with pre/post tool hooks:
+Automate workflows with pre-tool and post-tool hooks in `.unboundcode/hooks.yaml`:
 
 ```yaml
 # .unboundcode/hooks.yaml
@@ -578,11 +670,15 @@ hooks:
     command: "pytest -x"
 ```
 
+Hooks use `pre_tool` or `post_tool`. A hook can use `command` or `script` (a Python file in the repo).
+
+Hooks run only in a trusted folder, and only for the exact hook definitions and scripts you trusted. If you edit a hook, UnboundCode skips it until you trust it again.
+
 ---
 
 ## 📁 Project Configuration
 
-Create an `UNBOUNDCODE.md` in your project root to give the agent project-specific context:
+Create an `UNBOUNDCODE.md` in your project root to give the agent project context. Run `unboundcode init` to make a template.
 
 ```markdown
 # Project: My App
@@ -598,7 +694,7 @@ Create an `UNBOUNDCODE.md` in your project root to give the agent project-specif
 - Backend: FastAPI
 ```
 
-UnboundCode automatically reads this for every interaction.
+UnboundCode reads this file only in a trusted folder.
 
 ---
 
@@ -610,13 +706,13 @@ Auto-detect your project's languages, frameworks, commands, and more:
 unboundcode scan
 ```
 
-Detects: package.json, pyproject.toml, Makefile, Dockerfile, CI/CD configs, test runners, linters, and more.
+It finds `package.json`, `pyproject.toml`, `Makefile`, `Dockerfile`, CI/CD configs, test runners, linters, and more.
 
 ---
 
 ## 🖥️ Headless Mode (CI/CD)
 
-Run UnboundCode in non-interactive pipelines:
+Run UnboundCode without prompts:
 
 ```bash
 unboundcode chat "Generate unit tests for api.py" --headless --json
@@ -626,6 +722,8 @@ unboundcode chat "Generate unit tests for api.py" --headless --json
 { "response": "I've created tests in test_api.py...", "success": true }
 ```
 
+On error, `--json` prints `{"error": "...", "success": false}`.
+
 ---
 
 ## 📦 Installation
@@ -633,42 +731,43 @@ unboundcode chat "Generate unit tests for api.py" --headless --json
 ### Recommended
 
 ```bash
-pipx install unboundcode
+pipx install "unboundcode[web]"
 ```
+
+Requires Python 3.11 or newer. The `web` extra adds the dashboard dependencies.
 
 ### Alternatives
 
 ```bash
 # Using pip
-pip install unboundcode
+pip install "unboundcode[web]"
 
 # From source (for development)
-git clone https://github.com/unboundcode/unboundcode.git
-cd unboundcode && pip install -e .
+git clone https://github.com/fazcodev/unboundcode.git
+cd unboundcode
+pip install -e ".[dev,web]"
 ```
 
-### Browser Support (optional)
+### Browser support (optional)
 
 ```bash
+pip install playwright
 playwright install chromium
 ```
+
+`pip install "unboundcode[browser]"` also installs Playwright.
 
 ---
 
 ## ⚙️ Configuration
 
 ```bash
-# Full interactive setup (recommended for first time)
-unboundcode setup
-
-# Or just configure the API key
-unboundcode login
-
-# View current config
-unboundcode config --show
+unboundcode setup          # Full guided setup
+unboundcode login          # Set provider API keys only
+unboundcode config --show  # Show the default provider and config location
 ```
 
-Or use environment variables:
+Or use environment variables. A saved key wins over a shell variable:
 
 ```bash
 export GEMINI_API_KEY="your-key"
@@ -676,93 +775,140 @@ export OPENAI_API_KEY="your-key"
 export ANTHROPIC_API_KEY="your-key"
 ```
 
+The main config file is `~/.unboundcode/config.yaml`. API keys live in `~/.unboundcode/.credentials`.
+
 ---
 
-## 🛠️ All Commands
+## 🛠️ Command Reference
 
-| Command                     | Description                                                             |
-| --------------------------- | ----------------------------------------------------------------------- |
-| `unboundcode`                  | Start interactive chat (default)                                        |
-| `unboundcode chat`             | Chat or one-shot task (`--provider`, `--model`, `--effort`, `--headless`, `--json`) |
-| `unboundcode arcane`            | Autonomous task completion with feedback loop                           |
-| `unboundcode plan`             | Generate execution plan (TASK.md)                                       |
-| `/swarm` (in chat)             | Multi-agent swarm execution                                             |
-| `/swarm-models` (in chat)      | Pick a model, effort, or Best per role; disable debugger, devops, or merger |
-| `/effort` (in chat)            | Show or change the current model's reasoning effort                    |
-| `/compaction` (in chat)        | Compact context now (`/compaction <focus>`), or use `status` / `auto on\|off\|NN%`; runs automatically near the window limit |
-| `/auto-approve` (in chat)      | ⚠ Toggle running every tool call without permission prompts for this session; saved with the session and restored when it is resumed; the command list shows ON/OFF and Enter flips it |
-| `unboundcode models list`      | Show quality tiers, providers, context, and prices (`--available`)     |
-| `unboundcode models explain`   | Show the deterministic Best model for a role                           |
-| `unboundcode background`       | Run task in background                                                  |
-| `unboundcode jobs`             | Check background job status                                             |
-| `unboundcode web`              | Launch web dashboard                                                    |
-| `unboundcode setup`            | Full guided setup                                                       |
-| `unboundcode login`            | Configure API keys                                                      |
-| `unboundcode config`           | Manage configuration (`--show`, `--set-provider`)                       |
-| `unboundcode tools`            | Inspect the tool runtime (`--status`, `--refresh`)                      |
-| `unboundcode scan`             | Discover project capabilities                                           |
-| `unboundcode init`             | Create UNBOUNDCODE.md template                                             |
-| `unboundcode skills`           | Manage reusable workflows                                               |
-| `unboundcode plugins`          | Manage plugins                                                          |
-| `unboundcode mcp`              | Configure MCP servers                                                   |
-| **Agent**                   |                                                                         |
-| `unboundcode agent start`      | Start the autonomous daemon                                             |
-| `unboundcode agent stop`       | Stop the daemon                                                         |
-| `unboundcode agent status`     | Show daemon status                                                      |
-| `unboundcode agent task`       | Submit a task (`--priority`, `--wait`)                                  |
-| `unboundcode agent soul`       | View proactive behaviors                                                |
-| `unboundcode agent result`     | Get task result                                                         |
-| `unboundcode agent list`       | List all daemon tasks                                                   |
-| **Usage**                   |                                                                         |
-| `unboundcode usage`            | Usage summary                                                           |
-| `unboundcode usage daily`      | Day-by-day breakdown                                                    |
-| `unboundcode usage models`     | Per-model breakdown                                                     |
-| `unboundcode usage budget`     | Manage spending limits                                                  |
-| `unboundcode usage export`     | Export to CSV                                                           |
-| **Messaging**               |                                                                         |
-| `unboundcode messaging setup`  | Configure Telegram/WhatsApp/webhook                                     |
-| `unboundcode messaging status` | Check integration status                                                |
-| `unboundcode messaging test`   | Send test message                                                       |
-| `unboundcode messaging listen` | Start Telegram long-polling                                             |
-| `unboundcode messaging remove` | Remove an integration                                                   |
+### Start and chat
+
+| Command | What it does |
+| --- | --- |
+| `unboundcode` | Start interactive chat (default) |
+| `unboundcode chat [message]` | Chat or run a one-shot task. Flags: `--provider`, `--model`, `--effort`, `--headless`, `--json`, `--session`, `--worktree/--no-worktree`, `--classic`, `--max-iterations` |
+| `unboundcode plan "task"` | Write a step-by-step plan to `TASK.md` |
+| `unboundcode arcane "task"` | Run the autonomous loop (`--feedback`, `--max-iterations`, `--max-cost`) |
+| `unboundcode background "task"` | Run a task in the background |
+| `unboundcode jobs [job_id]` | List jobs or show one job |
+| `unboundcode sessions` | Browse saved sessions (`--limit`, `--json`) |
+| `unboundcode scan` | Detect project languages, frameworks, and commands |
+| `unboundcode init [path]` | Create an `UNBOUNDCODE.md` template |
+| `unboundcode trust [path]` | Trust a folder. Add `--off` to remove trust |
+| `unboundcode version` | Show the version |
+
+### Setup, dashboard, and config
+
+| Command | What it does |
+| --- | --- |
+| `unboundcode web` | Start the local dashboard (`--port`, `--no-browser`, `--print-url`, `--host`, `--dev`) |
+| `unboundcode setup` | Full guided setup: provider, messaging, soul, daemon |
+| `unboundcode login` | Set provider API keys |
+| `unboundcode config` | Manage config (`--show`, `--set-provider`, `--show-limits`, `--set-max-*`) |
+| `unboundcode tools --status` | Show tool runtime limits |
+
+### Agent
+
+| Command | What it does |
+| --- | --- |
+| `unboundcode agent start` | Start the daemon (`--foreground` to see logs) |
+| `unboundcode agent stop` | Stop the daemon |
+| `unboundcode agent status` | Show daemon state, PID, log path, and last error |
+| `unboundcode agent task "task"` | Submit a task (`--priority`, `--wait`) |
+| `unboundcode agent soul` | Show soul identity and proactive behaviors |
+| `unboundcode agent result [id]` | Show a task result |
+| `unboundcode agent list` | List tasks in the queue |
+
+### Usage and messaging
+
+| Command | What it does |
+| --- | --- |
+| `unboundcode usage` | Today's usage summary |
+| `unboundcode usage daily` | Day-by-day breakdown |
+| `unboundcode usage models` | Per-model breakdown |
+| `unboundcode usage budget` | Manage spending limits (`--set`, `--period`, `--action`, `--clear`) |
+| `unboundcode usage export` | Export to CSV or JSON |
+| `unboundcode messaging setup <platform>` | Configure Telegram, WhatsApp, or webhook |
+| `unboundcode messaging pair` | Print a one-time pairing code |
+| `unboundcode messaging status` | Check integration status |
+| `unboundcode messaging test <platform> <chat_id>` | Send a test message |
+| `unboundcode messaging listen` | Start Telegram long-polling |
+| `unboundcode messaging remove <platform>` | Remove an integration |
+
+### Memory, safety, and models
+
+| Command | What it does |
+| --- | --- |
+| `unboundcode memory <command>` | `status`, `facts`, `show`, `confirm`, `supersede`, `forget`, `init --repo`, `sync`, `prune`, `export`, `import`, `doctor`, `stats`, `extraction`, `promote`, `jobs` |
+| `unboundcode checkpoint` | `list`, `show`, `prune`, and `restore` file checkpoints |
+| `unboundcode worktree` | `list`, `remove`, and `prune` managed git worktrees |
+| `unboundcode models list` | Show model tiers, providers, context, and prices (`--available`, `--unmapped`, `--tier`) |
+| `unboundcode models explain <role>` | Show the default Best model for a role |
+
+### Extensions
+
+| Command | What it does |
+| --- | --- |
+| `unboundcode skills --list` | List skills (`--run`, `--create`) |
+| `unboundcode plugins --list` | List plugins (`--create`) |
+| `unboundcode mcp` | Manage MCP servers (`--init`, `--list`, `--add`, `--confirm`, `--remove`) |
+
+### In-chat commands
+
+| Command | What it does |
+| --- | --- |
+| `/help`, `/clear` | Show the command list, or clear this session's history |
+| `/provider`, `/models`, `/key` | Switch provider, pick a model, or change the API key |
+| `/effort [level]` | Show or set reasoning effort for the current model |
+| `/swarm <task>`, `/swarm-models` | Run the multi-agent swarm, or pick models and roles |
+| `/auto-approve [on\|off]` | Toggle running tool calls without prompts for this session |
+| `/trust [on\|off]` | Toggle folder trust for this project |
+| `/worktree [on\|off\|status\|sync\|merge\|resolve\|abort]` | Use or manage an isolated session workspace |
+| `/compaction [focus\|status\|auto on\|off]` | Compact context now, show token use, or change auto-compaction |
+| `/sessions`, `/status` | Browse saved sessions, or show session info |
+| `/permissions`, `/sandbox` | List saved shell prefix rules, or manage sandbox path exceptions |
+| `/allow`, `/deny`, `/paths` | Manage file path rules |
+| `/allow-domain`, `/deny-domain`, `/domains` | Manage web domain rules |
+| `/attach <platform>`, `/attachments`, `/detach` | Connect or disconnect a Telegram or WhatsApp chat |
+| `/forget <uid> [--hard]`, `/memory-models` | Archive or delete a fact, or change memory models |
+| `/reveal-secrets [seconds]` | Show vendor secrets to the model for a short time |
 
 ---
 
 ## 🏗️ Architecture
 
-```
+```text
 ┌───────────────────────────────────────────────────────────────┐
-│                       UnboundCode CLI / Web                      │
+│                      UnboundCode CLI / Web                    │
 ├───────────────────────────────────────────────────────────────┤
-│  Enhanced Agent Loop (Orchestrator)                           │
+│  Agent Loop (Orchestrator)                                    │
 │  ├── Context Engine (bootstrap, pruning, compaction)          │
-│  ├── Smart Router (auto/eco/premium/free model selection)     │
-│  ├── Hierarchical Memory v2 (3-layer, salience-scored)        │
+│  ├── Smart Router (auto / eco / premium / free)               │
+│  ├── Memory v3 (typed facts, SQLite + local embeddings)       │
 │  ├── Session Manager (JSONL, crash-safe)                      │
-│  ├── Heartbeat System (proactive task scheduling)             │
-│  ├── Auth & Security (capabilities, sandbox, audit)           │
+│  ├── Auth & Security (profiles, trust, sandbox, audit)        │
 │  ├── Hooks Engine (pre/post tool automation)                  │
 │  └── Tool Registry                                            │
 ├───────────────────────────────────────────────────────────────┤
 │  Tools                                                        │
 │  ├── File (read, write, edit, glob, grep, directory)          │
-│  ├── Bash (terminal execution)                                │
-│  ├── Git (full version control)                               │
+│  ├── Shell (commands, background processes)                   │
+│  ├── Git (status, diff, commit, push, branch, ...)            │
 │  ├── Browser (Playwright automation)                          │
 │  ├── Memory (search, store)                                   │
 │  ├── Web (fetch, search)                                      │
 │  ├── Subagent (spawn specialists)                             │
 │  └── Notify Owner (Telegram, WhatsApp, webhook)               │
 ├───────────────────────────────────────────────────────────────┤
-│  Autonomous Systems                                           │
-│  ├── Daemon (24/7 task queue, proactive soul engine)           │
+│  Automation                                                   │
+│  ├── Daemon (task queue, proactive soul, optional file watch) │
 │  ├── Swarm (planner → workers → reviewer → merger)            │
-│  ├── Discovery (auto-detects project stack)                    │
-│  └── Intake (7 task sources: CLI, files, TASKS.md, cron, ...) │
+│  ├── Arcane Mode (plan, code, test, fix loop)                 │
+│  └── Discovery (detect project stack and commands)            │
 ├───────────────────────────────────────────────────────────────┤
 │  Web Dashboard (Next.js → FastAPI, 9 pages, WebSocket chat)   │
 ├───────────────────────────────────────────────────────────────┤
-│  LiteLLM (100+ Model Providers)                               │
+│  LiteLLM (AI model providers)                                 │
 └───────────────────────────────────────────────────────────────┘
 ```
 
@@ -770,44 +916,41 @@ export ANTHROPIC_API_KEY="your-key"
 
 A chat turn flows through the agent loop in `src/unboundcode/agent/`:
 
-1. **Context assembly** — the loop builds the prompt from the session
-   transcript, retrieved memory (typed, salience-scored; see
-   [Memory Architecture](UNBOUNDCODE-MEMORY-ARCHITECTURE.md)), and project
-   discovery, pruning/compaction keeping it inside the model's window.
-2. **Routing** — the smart router picks (or sticks to) a provider/model via
-   LiteLLM; manual `/model` and `/provider` picks are per-session and never
-   rewrite your global config.
-3. **Tool execution under a permission gate** — every tool call passes the
-   capability gate in `auth/`: reads are free, writes/shell need approval,
-   and anything arriving over chat (Telegram/WhatsApp/webhook) runs under a
-   scoped profile with secret redaction and YES/NO approvals.
-4. **Persistence** — turns append to a crash-safe JSONL session store;
-   memory extraction runs incrementally in the background.
+1. **Context assembly** — the loop builds the prompt from the session transcript, relevant memory, and project discovery. It prunes and compacts old content to stay inside the model's context window (the amount of text the model can read at once).
+2. **Routing** — the smart router picks a provider and model through LiteLLM. Manual `/models` and `/provider` picks apply at once and are saved as the default for new sessions.
+3. **Tool execution with permissions** — every tool call passes the permission gate. Read tools run freely. Tools that need approval stop and ask. Anything from Telegram, WhatsApp, or a webhook runs with a smaller permission set, secret redaction, and YES/NO approvals.
+4. **Saving** — turns go into a crash-safe JSONL session file. Memory extraction runs in the background.
 
-The same loop is driven three ways: the interactive CLI (with a queued-prompt
-dock for typing while a turn runs), the FastAPI web dashboard, and the
-autonomous daemon/swarm. Each interactive session gets an isolated git
-worktree; changes merge back to your checkout through a three-way merge that
-refuses to apply on conflict.
+The same loop runs in the CLI, the web dashboard, the daemon, and the swarm. Each interactive chat has a prompt queue, so you can type the next message while a turn runs.
+
+### Workspaces
+
+By default, a session works directly in your checkout. To isolate a session, start it with `--worktree`, run `/worktree on` in chat, or set `workspace.default_mode: isolated` in config.
+
+UnboundCode then makes a hidden git workspace on an internal branch. Clean changes merge back at the end of a turn. Conflicts stop and wait for your choice for each file. `unboundcode worktree list|remove|prune` manages these workspaces.
+
+### Sessions
+
+`/sessions` or `unboundcode sessions` browses saved sessions by project. `unboundcode chat --session <id>` resumes one.
 
 ---
 
 ## 🤝 Contributing
 
-We welcome contributions! See [CONTRIBUTING.md](CONTRIBUTING.md).
+We welcome contributions. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```bash
-git clone https://github.com/unboundcode/unboundcode.git
+git clone https://github.com/fazcodev/unboundcode.git
 cd unboundcode
-pip install -e ".[dev]"
-pytest
+pip install -e ".[dev,web]"
+pytest tests
 ```
 
 ---
 
 ## 📄 License
 
-Apache 2.0 — Open Source forever.
+Apache 2.0 — Open Source forever. The license is declared in [pyproject.toml](pyproject.toml).
 
 ---
 

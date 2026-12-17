@@ -26,7 +26,10 @@ from unboundcode.auth.file_security import restrict_dir_to_owner, restrict_to_ow
 from unboundcode.worktrees.manager import WorktreeError, _run_git
 
 _GIT_TIMEOUT = 120.0
-_IGNORED_DIRS = {".git", "node_modules", ".venv", "__pycache__", "dist", "build", ".tox", ".mypy_cache"}
+_IGNORED_DIRS = {
+    ".git", "node_modules", ".venv", "__pycache__", "dist", "build", ".tox",
+    ".mypy_cache", ".unboundcode",
+}
 
 
 class WorkspaceError(RuntimeError):
@@ -238,7 +241,13 @@ def _dirty_paths(main: Path) -> list[str]:
         status = item[:2]
         raw = item[3:]
         if "R" in status or "C" in status:
-            index += 1  # skip the source path of a rename/copy
+            source = items[index] if index < len(items) else ""
+            index += 1
+            if "R" in status and source:
+                # A rename also removes the source path from main's tree;
+                # include it so snapshots and overlays delete the old path
+                # instead of keeping both old and new files.
+                paths.append(source)
         paths.append(raw)
     return paths
 
@@ -256,8 +265,7 @@ def dirty_paths_for_transfer(main: Path, is_git_main: bool) -> list[str]:
         dirs[:] = [d for d in dirs if d not in _IGNORED_DIRS]
         for name in files:
             full = Path(current) / name
-            if not full.is_symlink():
-                paths.append(full.relative_to(main).as_posix())
+            paths.append(full.relative_to(main).as_posix())
     return paths
 
 
@@ -673,11 +681,18 @@ class WorkspaceManager:
                 if seed:
                     _git(repo, "read-tree", seed, env=index_env)
                 dirty = _dirty_paths(main)
+                # A dirty submodule reports its directory path. Hashing or
+                # removing it would drop the gitlink from main's snapshot;
+                # skip it so the index keeps main HEAD's pointer.
+                gitlinks = set(self._detect_submodules(main))
             else:
                 index_path.unlink(missing_ok=True)
                 dirty = None  # overlay everything below
+                gitlinks = set()
             if workspace.is_git_main:
                 for rel in dirty or []:
+                    if rel in gitlinks:
+                        continue
                     if _excluded(rel, self.patterns):
                         continue
                     source = main / rel
@@ -810,6 +825,22 @@ class WorkspaceManager:
             if completed.returncode == 1
             else []
         )
+        if completed.returncode == 1 and not conflicts:
+            raise WorkspaceError(
+                "MERGE_FAILED",
+                "git merge-tree reported conflicts that could not be parsed; "
+                "refusing to apply anything to main.",
+            )
+        conflict_paths = {conflict.path for conflict in conflicts}
+        if workspace.resolution_decisions:
+            pruned = {
+                path: decision
+                for path, decision in workspace.resolution_decisions.items()
+                if path in conflict_paths
+            }
+            if pruned != workspace.resolution_decisions:
+                workspace.resolution_decisions = pruned
+                workspace.save()
         # Per-file decisions gate the apply: every conflicted path needs
         # an explicit approve (session version) or reject (main version).
         # Undecided paths block with a listing — no silent defaults.
@@ -845,7 +876,9 @@ class WorkspaceManager:
                 )
                 entry = _git(repo, "ls-tree", decided_ref, "--", rel, check=False)
                 parts = entry.stdout.split()
-                if entry.returncode == 0 and len(parts) >= 3 and parts[1] == "blob":
+                if entry.returncode == 0 and len(parts) >= 3 and parts[1] in (
+                    "blob", "commit"  # commit = submodule gitlink (mode 160000)
+                ):
                     _git(
                         repo,
                         "update-index",
@@ -956,17 +989,13 @@ class WorkspaceManager:
         self,
         workspace: Workspace,
         *,
-        apply_clean: bool = True,
         keep_isolated: bool = False,
     ) -> MergeResult:
         """Three-way merge of the session branch into main (plan §6.5).
 
-        Clean merges apply to main's working tree. Conflicts apply nothing
-        and are returned structurally. Refuses when main has dirty files
-        overlapping the paths the merge would touch. With
-        ``apply_clean=False`` (workspace.auto_merge_clean=false) a clean
-        merge is reported as ``ready`` without applying; call again with
-        ``apply_clean=True`` to apply the approved merge.
+        Clean merges always apply to main's working tree without prompting.
+        Conflicts apply nothing and are returned structurally. Refuses when
+        main has dirty files overlapping the paths the merge would touch.
 
         With ``keep_isolated=True`` (per-turn auto-merge) a clean apply is
         followed by folding main-now into the session branch and advancing
@@ -993,6 +1022,15 @@ class WorkspaceManager:
         elif completed.returncode == 1 and lines:
             merged_tree = lines[0].strip()
             conflicts = self._parse_merge_conflicts(repo, workspace, main_now, lines[1:])
+            if not conflicts:
+                # Never apply a conflicted tree just because its output could
+                # not be parsed (odd git version, SHA-256 hashes, unusual
+                # path bytes): that would write conflict markers into main.
+                raise WorkspaceError(
+                    "MERGE_FAILED",
+                    "git merge-tree reported conflicts that could not be "
+                    "parsed; refusing to apply anything to main.",
+                )
         else:
             raise WorkspaceError(
                 "MERGE_FAILED",
@@ -1001,6 +1039,15 @@ class WorkspaceManager:
             )
 
         if conflicts:
+            # A conflict round only keeps decisions for paths still in
+            # conflict. Stale decisions for paths that dropped out must not
+            # auto-apply if they conflict again later.
+            conflict_paths = {conflict.path for conflict in conflicts}
+            workspace.resolution_decisions = {
+                path: decision
+                for path, decision in workspace.resolution_decisions.items()
+                if path in conflict_paths
+            }
             workspace.state = "conflict"
             workspace.save()
             return MergeResult(
@@ -1014,6 +1061,7 @@ class WorkspaceManager:
 
         changed = self._tree_diff_paths(repo, main_now, merged_tree)
         if not changed:
+            workspace.resolution_decisions.clear()
             if keep_isolated:
                 # Nothing to apply, but main may have moved: fold it in so
                 # the next turn starts from a current base.
@@ -1023,17 +1071,6 @@ class WorkspaceManager:
                 workspace.state = "merged"
             workspace.save()
             return MergeResult(outcome="no_changes", message="No session changes to merge.")
-
-        if not apply_clean:
-            return MergeResult(
-                outcome="ready",
-                changed_files=changed,
-                message=(
-                    f"Clean merge ready ({len(changed)} file(s)); "
-                    "auto_merge_clean is off, so nothing was applied. "
-                    "Run /worktree merge again to apply."
-                ),
-            )
 
         # §6.5 step 1: hold the main checkout lock briefly while applying,
         # so two merge-backs (or a merge racing a checkpoint close) cannot
@@ -1065,6 +1102,7 @@ class WorkspaceManager:
         if refused is not None:
             return refused
 
+        workspace.resolution_decisions.clear()
         if keep_isolated:
             self._fold_main_into_branch(workspace, main_now, merged_tree)
             workspace.state = "active"
@@ -1195,6 +1233,10 @@ class WorkspaceManager:
         old_base = workspace.base_sha
         workspace.base_sha = main_now
         workspace.previous_base_sha = old_base
+        # A successful sync settles any earlier conflict round: its decisions
+        # and conflict state no longer apply.
+        workspace.resolution_decisions.clear()
+        workspace.state = "active"
         workspace.save()
         return MergeResult(
             outcome="merged",
@@ -1213,7 +1255,8 @@ class WorkspaceManager:
         """
         import re
 
-        info_re = re.compile(r"^\d{6} [0-9a-f]{40} ([123])\t(.+)$")
+        # Object ids are 40 hex chars for SHA-1 and 64 for SHA-256 repos.
+        info_re = re.compile(r"^\d{6} [0-9a-f]{40,64} ([123])\t(.+)$")
         stages: dict[str, set[int]] = {}
         order: list[str] = []
         for line in lines:
@@ -1268,6 +1311,70 @@ class WorkspaceManager:
             return []
         return [p for p in completed.stdout.split("\0") if p]
 
+    def _git_path_matches_snapshot(
+        self,
+        main: Path,
+        repo: Path,
+        main_now: str,
+        rel: str,
+        dirty: set[str],
+    ) -> bool:
+        """True when main's current working state for `rel` still equals
+        the main snapshot tree entry. Uses main's own git filters so
+        CRLF/attribute-normalized clean files compare equal (a raw byte
+        check would misread every autocrlf working file as changed)."""
+        entry = _git(repo, "ls-tree", main_now, "--", rel, check=False)
+        parts = entry.stdout.split()
+        snap_mode = parts[0] if len(parts) >= 3 else ""
+        snap_oid = parts[2] if len(parts) >= 3 else None
+        current = main / rel
+        if snap_mode == "160000":
+            # Gitlink: dirty submodule or a moved pointer is a change.
+            if rel in dirty:
+                return False
+            if (current / ".git").exists():
+                head = _git(current, "rev-parse", "HEAD", check=False)
+                if head.returncode == 0 and head.stdout.strip() != snap_oid:
+                    return False
+            return True
+        if snap_oid is None:
+            return not (current.exists() or current.is_symlink())
+        if current.is_symlink():
+            if snap_mode != "120000":
+                return False
+            completed = subprocess.run(
+                [_git_executable(main), "-C", str(main), "hash-object", "--stdin"],
+                input=os.fsencode(os.readlink(current)),
+                capture_output=True,
+                timeout=_GIT_TIMEOUT,
+            )
+            return (
+                completed.returncode == 0
+                and completed.stdout.decode().strip() == snap_oid
+            )
+        if current.is_file():
+            if snap_mode not in ("100644", "100755"):
+                return False
+            completed = subprocess.run(
+                [
+                    _git_executable(main),
+                    "-C",
+                    str(main),
+                    "hash-object",
+                    f"--path={rel}",
+                    "--",
+                    str(current),
+                ],
+                capture_output=True,
+                timeout=_GIT_TIMEOUT,
+            )
+            return (
+                completed.returncode == 0
+                and completed.stdout.decode().strip() == snap_oid
+            )
+        # Snapshot had a file; current path is missing or is a directory.
+        return False
+
     def _apply_tree_to_main(
         self,
         workspace: Workspace,
@@ -1278,48 +1385,59 @@ class WorkspaceManager:
     ) -> MergeResult | None:
         """Write merged-tree versions of `changed` paths into main.
 
-        Returns a refusal MergeResult when main's dirty files overlap;
-        None on success. Overlap is content-aware when `main_now` is
-        given: a dirty path whose current content still equals the
-        snapshot is safe (it was captured in the merge computation —
+        Returns a refusal MergeResult when main's state changed on a path
+        this merge would touch; None on success. Overlap is content-aware
+        when `main_now` is given: a path whose current content still equals
+        the snapshot is safe (it was captured in the merge computation —
         e.g. our own previous per-turn apply, which leaves main dirty
         vs HEAD by design); only paths changed *after* the snapshot
         block the apply.
         """
         main = workspace.main_path
-        if workspace.is_git_main:
-            dirty = set(_dirty_paths(main))
-            candidates = sorted(dirty & set(changed))
-            overlap: list[str] = []
-            for rel in candidates:
-                if main_now is None:
+        # Compare every path this merge would write with the snapshot used
+        # for the merge computation. For a git main this catches both dirty
+        # worktree edits and commits made after the snapshot (a clean path
+        # is absent from _dirty_paths, so filtering by dirty state would miss
+        # a concurrent main commit and overwrite it); for a non-git main it
+        # is the only overlap check available.
+        candidates = sorted(set(changed))
+        overlap: list[str] = []
+        dirty = set(_dirty_paths(main)) if workspace.is_git_main else set()
+        for rel in candidates:
+            if main_now is None:
+                overlap.append(rel)
+                continue
+            if workspace.is_git_main:
+                if not self._git_path_matches_snapshot(
+                    main, repo, main_now, rel, dirty
+                ):
                     overlap.append(rel)
-                    continue
-                snapshot = subprocess.run(
-                    [_git_executable(repo), "-C", str(repo), "cat-file", "-p", f"{main_now}:{rel}"],
-                    capture_output=True,
-                    timeout=_GIT_TIMEOUT,
-                )
-                current = main / rel
-                if current.is_symlink():
-                    current_bytes = os.readlink(current).encode("utf-8")
-                elif current.is_file():
-                    current_bytes = current.read_bytes()
-                else:
-                    current_bytes = None
-                snapshot_bytes = snapshot.stdout if snapshot.returncode == 0 else None
-                if current_bytes != snapshot_bytes:
-                    overlap.append(rel)
-            if overlap:
-                return MergeResult(
-                    outcome="refused",
-                    changed_files=changed,
-                    message=(
-                        "Main has uncommitted changes in files this merge would "
-                        f"touch: {', '.join(overlap)}. Commit or stash them in "
-                        "main first, then retry the merge."
-                    ),
-                )
+                continue
+            snapshot = subprocess.run(
+                [_git_executable(repo), "-C", str(repo), "cat-file", "-p", f"{main_now}:{rel}"],
+                capture_output=True,
+                timeout=_GIT_TIMEOUT,
+            )
+            current = main / rel
+            if current.is_symlink():
+                current_bytes = os.readlink(current).encode("utf-8")
+            elif current.is_file():
+                current_bytes = current.read_bytes()
+            else:
+                current_bytes = None
+            snapshot_bytes = snapshot.stdout if snapshot.returncode == 0 else None
+            if current_bytes != snapshot_bytes:
+                overlap.append(rel)
+        if overlap:
+            return MergeResult(
+                outcome="refused",
+                changed_files=changed,
+                message=(
+                    "Main changed in files this merge would touch: "
+                    f"{', '.join(overlap)}. Commit, stash, or revert them "
+                    "in main first, then retry the merge."
+                ),
+            )
         degraded = set(workspace.degraded_symlinks) | set(
             workspace.unprovisioned_submodules
         )
@@ -1412,6 +1530,9 @@ class WorkspaceManager:
         agent adds the proposed diff, per-hunk reasoning (including why
         discarding main's change is safe when it proposes to), and test
         evidence; nothing is applied without user approval.
+
+        If the merge is clean instead of conflicted, it applies automatically
+        (clean merges never prompt).
         """
         result = self.merge_back(workspace)
         if result.outcome != "conflict":
@@ -1510,10 +1631,14 @@ class WorkspaceManager:
         mutates main or the workspace.
         """
         repo = workspace.repo
+        main_tree = ""
         try:
             main_now = self._main_now_commit(workspace)
+            tree_result = _git(repo, "rev-parse", f"{main_now}^{{tree}}", check=False)
+            if tree_result.returncode == 0:
+                main_tree = tree_result.stdout.strip()
         except WorkspaceError:
-            return {"moved": False, "files": [], "shortstat": ""}
+            return {"moved": False, "files": [], "shortstat": "", "main_tree": ""}
         completed = _git(
             repo,
             "diff",
@@ -1544,6 +1669,7 @@ class WorkspaceManager:
             "moved": bool(files),
             "files": files,
             "shortstat": shortstat,
+            "main_tree": main_tree,
         }
 
     def status(self, workspace: Workspace) -> dict[str, Any]:

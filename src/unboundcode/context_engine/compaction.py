@@ -23,6 +23,7 @@ import asyncio
 import copy
 import json
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
@@ -75,6 +76,12 @@ DEFAULT_CAPS: dict[str, int] = {
 }
 
 _MAX_CHUNKS = 4
+
+_RULES_HEADING_RE = re.compile(
+    r"(?im)^[ \t]*#{2,3}[ \t]*rules\b[^\n]*(?:\n|$)"
+)
+_GOAL_HEADING_RE = re.compile(r"(?im)^[ \t]*#{2,3}[ \t]*goal\b")
+_NEXT_HEADING_RE = re.compile(r"(?m)^[ \t]*#{2,3}[ \t]+\S")
 
 SUMMARY_PROMPT = """You are compacting the working context of a coding agent so it can
 continue the task without the original messages. Output ONLY the markdown below.
@@ -193,6 +200,39 @@ def _head_tail(text: str, head: int, tail: int) -> str:
     return f"{text[:head]}\n... [{omitted} chars omitted] ...\n{text[-tail:]}"
 
 
+def _cleared_with_memory(
+    cleared: list[Any], clean: list[Any], original: list[Any]
+) -> list[Any]:
+    """Keep memory parts on a Stage-A-only result while copying cleared results."""
+
+    result = [copy.copy(message) for message in original]
+    for index, message in enumerate(cleared):
+        if index >= len(result) or message_role(message) != "tool":
+            continue
+        if message_content(message) == message_content(clean[index]):
+            continue
+        content = message_content(message)
+        target = result[index]
+        if isinstance(target, dict):
+            target["content"] = content
+        else:
+            target.content = content
+    return result
+
+
+def _last_real_user(messages: Iterable[Any]) -> str:
+    """Last persisted, non-checkpoint user message, verbatim and bounded."""
+
+    value = ""
+    for message in messages:
+        if message_role(message) != "user" or message_seq(message) is None:
+            continue
+        content = (message_content(message) or "").strip()
+        if content and not is_checkpoint_content(content):
+            value = content[:ACTIVE_REQUEST_MAX_CHARS]
+    return value
+
+
 def format_span(
     messages: Iterable[Any], *, caps: dict[str, int] | None = None
 ) -> str:
@@ -261,11 +301,11 @@ def build_summary_prompt(
 def _cap_summary(summary: str, max_tokens: int) -> str:
     """Trim an over-long summary at a section boundary.
 
-    ``summary_max_tokens`` is enforced in the prompt and by the request's
-    ``max_tokens``, but neither stops a model from spending the whole
-    allowance (plus the +500 headroom) on prose. The checkpoint reserve in
-    the budget assumes the summary stays near the cap, so an over-long one
-    is cut back to the last complete ``##`` section that fits.
+    ``summary_max_tokens`` is enforced in the prompt, but that does not stop
+    a model from returning more prose than the prompt asks for. The
+    checkpoint reserve in the budget assumes the summary stays near the cap,
+    so an over-long one is cut back to the last complete ``##`` section that
+    fits.
     """
 
     if max_tokens <= 0 or estimate_text(summary) <= max_tokens:
@@ -291,37 +331,39 @@ def _cap_summary(summary: str, max_tokens: int) -> str:
 def parse_summary(text: str) -> tuple[str, list[str]]:
     """Split the model output into narrative sections and raw rule lines.
 
-    Tolerant by design: heading matching is case-insensitive, and a missing
-    ``## RULES`` heading is not fatal — the whole text becomes the summary
-    and the caller falls back to regex-derived rules. Discarding an
-    otherwise good summary over heading formatting was the bug behind
-    "Summarizer failed ... kept the conversation as it was".
+    Tolerant by design: heading matching is case-insensitive, headings may
+    appear in any order, and a missing ``## RULES`` heading is not fatal —
+    the whole text becomes the summary and the caller falls back to
+    regex-derived rules. Discarding an otherwise good summary over heading
+    formatting was the bug behind "Summarizer failed ... kept the
+    conversation as it was".
     """
 
     value = (text or "").strip()
     if not value:
         raise SummaryError("the summary is empty")
     lowered = value.lower()
-    index = lowered.find("## rules")
-    if index < 0:
+    has_goal = bool(_GOAL_HEADING_RE.search(value)) or "## goal" in lowered
+    rules_match = _RULES_HEADING_RE.search(value)
+    if rules_match is None:
         # No RULES heading. Tolerated only when the text still looks like a
         # structured checkpoint (a GOAL section is present) — the caller
         # supplies rules from the regex floor. Headless garbage ("not a
         # checkpoint", refusals) still fails, preserving the safety
         # contract that an unparseable summary never replaces history.
-        if "## goal" in lowered:
+        if has_goal:
             return value, []
         raise SummaryError("the summary has no ## RULES section")
-    after = value[index + len("## RULES") :]
-    goal = after.lower().find("## goal")
-    if goal < 0:
+    rules_start, rules_end = rules_match.span()
+    if not has_goal:
         # Rules present but no GOAL heading: dash-prefixed lines are the
         # rules; the remaining lines are the narrative. Returning the rule
         # lines inside the narrative too would duplicate them in the
         # rendered checkpoint and spend summary-cap budget on them.
+        rest = value[rules_end:]
         rules: list[str] = []
         narrative_lines: list[str] = []
-        for line in after.splitlines():
+        for line in rest.splitlines():
             stripped = line.strip()
             if stripped.startswith("- "):
                 rule = stripped[2:].strip()
@@ -330,9 +372,10 @@ def parse_summary(text: str) -> tuple[str, list[str]]:
             else:
                 narrative_lines.append(line)
         return "\n".join(narrative_lines).strip(), rules
-    rules_text = after[:goal]
-    summary = after[goal:].strip()
-    rules: list[str] = []
+    next_heading = _NEXT_HEADING_RE.search(value, rules_end)
+    rules_span_end = next_heading.start() if next_heading is not None else len(value)
+    rules_text = value[rules_end:rules_span_end]
+    rules = []
     for line in rules_text.splitlines():
         line = line.strip()
         if not line:
@@ -347,6 +390,9 @@ def parse_summary(text: str) -> tuple[str, list[str]]:
             # A stray heading is not a rule.
             continue
         rules.append(line)
+    before = value[:rules_start].strip()
+    after = value[rules_span_end:].strip()
+    summary = "\n".join(part for part in (before, after) if part).strip()
     return summary, rules
 
 
@@ -442,11 +488,13 @@ class ContextCompactor:
 
         config = self.config
         budget = budget or compute_budget(DEFAULT_WINDOW)
-        work = [copy.copy(message) for message in messages]
-        # Memory is context, not conversation. Strip it before anything is
-        # measured or summarized so it can never be paraphrased into a
-        # checkpoint.
-        strip_memory_parts(work)
+        # ``clean`` is the memory-free source for summarization and state
+        # extraction. ``work`` is the copy Stage A may mutate; keeping the
+        # two separate means cleared tool results are still summarized with
+        # their original error text and exit status.
+        clean = [copy.copy(message) for message in messages]
+        strip_memory_parts(clean)
+        work = [copy.copy(message) for message in clean]
 
         result = CompactionResult(trigger=trigger)
         result.tokens_before = (
@@ -472,13 +520,13 @@ class ContextCompactor:
             if cleared:
                 result.cleared_results = cleared
                 result.tokens_after = estimate_messages(work) + int(overhead)
-                result.messages = work
                 result.method = "cleared"
         if (
             cleared
             and not force
             and result.tokens_after <= int(0.8 * budget.trigger)
         ):
+            result.messages = _cleared_with_memory(work, clean, messages)
             result.ok = True
             result.reason = "tool results were enough"
             return result
@@ -495,13 +543,16 @@ class ContextCompactor:
         )
         if cut is None:
             if result.method == "cleared":
+                result.messages = _cleared_with_memory(work, clean, messages)
                 result.ok = True
                 result.reason = "tool results were enough"
             else:
                 result.reason = "nothing to compact"
             return result
 
-        old = work[:cut]
+        # Summaries and state come from the untouched, memory-free source;
+        # only the retained tail uses the Stage-A-cleared copies.
+        old = clean[:cut]
         tail = [message for message in work[cut:] if message_role(message) != "system"]
         system_messages = [
             message for message in work if message_role(message) == "system"
@@ -513,14 +564,15 @@ class ContextCompactor:
         # N6: use only the persisted checkpoint, never a message that looks
         # like a checkpoint (first compaction after /clear has none).
         previous_text = render_checkpoint(previous) if previous is not None else ""
-        active_request = ""
-        for message in old:
-            if message_role(message) != "user":
-                continue
-            content = (message_content(message) or "").strip()
-            if is_checkpoint_content(content):
-                continue
-            active_request = content[:ACTIVE_REQUEST_MAX_CHARS]
+        # An active request is only needed when the cut lands mid-turn (the
+        # retained tail starts with an assistant/tool message). At a clean
+        # user boundary the new request is already in the tail; labelling an
+        # older, completed request as "active" would mislead the model.
+        active_request = (
+            _last_real_user(old)
+            if tail and message_role(tail[0]) != "user"
+            else ""
+        )
         state = extract_state(old, previous.state if previous else None)
 
         kind = "llm"
@@ -538,6 +590,8 @@ class ContextCompactor:
             if trigger == "manual" or (
                 trigger == "auto" and result.tokens_before <= budget.hard
             ):
+                if cleared:
+                    result.messages = _cleared_with_memory(work, clean, messages)
                 result.method = "cleared" if cleared else "none"
                 result.ok = bool(cleared)
                 result.reason = f"summarizer failed: {error}"
@@ -566,7 +620,7 @@ class ContextCompactor:
 
         sources: list[str] = []
         for message in old:
-            if message_role(message) != "user":
+            if message_role(message) != "user" or message_seq(message) is None:
                 continue
             content = (message_content(message) or "").strip()
             if content and not is_checkpoint_content(content):
@@ -644,14 +698,18 @@ class ContextCompactor:
                 ]
                 if not smaller or message_seq(smaller[0]) is None:
                     continue
+                segment = [
+                    message
+                    for message in clean[cut:boundary]
+                    if message_role(message) != "system"
+                ]
                 trial = copy.copy(checkpoint)
-                trial.state = extract_state(work[cut:boundary], checkpoint.state)
-                for message in work[cut:boundary]:
-                    if message_role(message) != "user":
-                        continue
-                    content = (message_content(message) or "").strip()
-                    if content and not is_checkpoint_content(content):
-                        trial.active_request = content[:ACTIVE_REQUEST_MAX_CHARS]
+                trial.state = extract_state(segment, checkpoint.state)
+                trial.active_request = (
+                    ""
+                    if message_role(smaller[0]) == "user"
+                    else _last_real_user([*old, *segment])
+                )
                 if _size(self._build(system_messages, trial, smaller)) <= limit:
                     chosen = boundary
                     chosen_tail = smaller
@@ -671,35 +729,41 @@ class ContextCompactor:
                 and chosen_tail
                 and message_seq(chosen_tail[0]) is not None
             ):
-                skipped = [
+                skipped_clean = [
                     message
-                    for message in work[cut:chosen]
+                    for message in clean[cut:chosen]
                     if message_role(message) != "system"
                 ]
                 skipped_users = [
                     (message_content(message) or "").strip()
-                    for message in skipped
+                    for message in skipped_clean
                     if message_role(message) == "user"
+                    and message_seq(message) is not None
                     and message_content(message)
                     and not is_checkpoint_content(message_content(message))
                 ]
                 trial = copy.copy(checkpoint)
-                trial.state = extract_state(skipped, checkpoint.state)
-                for content in skipped_users:
-                    trial.active_request = content[:ACTIVE_REQUEST_MAX_CHARS]
+                trial.state = extract_state(skipped_clean, checkpoint.state)
+                trial.active_request = (
+                    ""
+                    if message_role(chosen_tail[0]) == "user"
+                    else _last_real_user([*old, *skipped_clean])
+                )
                 try:
                     if kind == "llm":
                         folded, extra_rules = await self._summarize(
-                            skipped,
+                            skipped_clean,
                             render_checkpoint(trial),
                             focus,
                             config,
                         )
                         trial.summary = folded
                     else:
-                        trial.summary = extractive_summary([*old, *skipped])
+                        trial.summary = extractive_summary(
+                            [*old, *skipped_clean]
+                        )
                         extra_rules = rules_regex_floor(
-                            [*old, *skipped],
+                            [*old, *skipped_clean],
                             max_items=config.pinned_rules_max,
                         )
                 except asyncio.CancelledError:

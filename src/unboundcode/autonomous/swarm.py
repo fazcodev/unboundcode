@@ -45,6 +45,7 @@ from unboundcode.worktrees.lock import CheckoutBusy, CheckoutLock
 from unboundcode.worktrees.manager import WorktreeError, WorktreeManager
 from unboundcode.worktrees.paths import (
     canonical_checkout_root,
+    canonical_project_root,
     is_within,
     path_key,
     rel_path,
@@ -282,9 +283,21 @@ class SwarmOrchestrator:
         disabled_roles: Iterable[str] | None = None,
         auto_roles: Iterable[str] | None = None,
         default_effort: str = "",
+        canonical_project_path: Path | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.project_path = Path(project_path or Path.cwd())
+        # Memory/checkpoint identity of every worker. A swarm launched from
+        # an isolated session runs in the hidden workspace repo, which
+        # canonicalizes to itself; the caller passes the canonical main root
+        # so workers still share the project's memory namespace.
+        if canonical_project_path is not None:
+            self.canonical_project_path = Path(canonical_project_path)
+        else:
+            try:
+                self.canonical_project_path = canonical_project_root(self.project_path)
+            except Exception:  # noqa: BLE001 - keep the invoked path as the key
+                self.canonical_project_path = self.project_path
         self.max_parallel = max(1, int(max_parallel))
         self.enable_review = enable_review
         self.max_subtask_iterations = max(1, int(max_subtask_iterations))
@@ -1243,7 +1256,8 @@ class SwarmOrchestrator:
                 "{bootstrap_context}\n{context_additions}\n{skills_context}\n"
             ),
             max_iterations=max_iterations,
-            project_path=project_path,
+            project_path=self.canonical_project_path,
+            worktree_path=project_path,
             conversation_id=conversation_id,
             enable_memory=True,
             memory_read_only=True,  # Plan 10.6.6: workers retrieve, the orchestrator writes
@@ -1320,7 +1334,8 @@ class SwarmOrchestrator:
             provider=provider,
             tools=tools,
             max_iterations=8,
-            project_path=integration,
+            project_path=self.canonical_project_path,
+            worktree_path=integration,
             enable_memory=False,
             system_prompt=ROLE_PROMPTS[AgentRole.MERGER],
             permission_gate=gate,

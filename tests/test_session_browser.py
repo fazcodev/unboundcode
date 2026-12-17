@@ -209,20 +209,138 @@ def test_delete_key_removes_the_highlighted_session(store, monkeypatch) -> None:
 
     assert not store.path_for(target).exists()
     assert "Del delete" in str(seen["hint"])
-    assert all(item.value != target for item in seen["remaining"])
+    remaining, notice = seen["remaining"]
+    assert all(item.value != target for item in remaining)
+    assert "Deleted session" in notice
+    assert "1 saved session left" in notice
 
 
 def test_the_running_session_cannot_be_deleted(store, monkeypatch) -> None:
     rows = collect_rows(store=store)
     target = str(rows[0]["key"])
+    seen: dict[str, object] = {}
 
     def fake_pick(console, title, items, **kwargs):
-        kwargs["on_delete"](target)
+        seen["outcome"] = kwargs["on_delete"](target)
         return None
 
     monkeypatch.setattr(browser, "pick", fake_pick)
     assert run_session_browser(_console(), store=store, current_key=target) is None
     assert store.path_for(target).exists()
+    remaining, notice = seen["outcome"]
+    assert "cannot be deleted" in notice
+    assert any(item.value == target for item in remaining)
+
+
+def test_bare_current_session_id_is_still_protected(store, monkeypatch) -> None:
+    rows = collect_rows(store=store)
+    row = rows[0]
+    target = str(row["key"])
+    seen: dict[str, object] = {}
+
+    def fake_pick(console, title, items, **kwargs):
+        seen["outcome"] = kwargs["on_delete"](target)
+        return None
+
+    monkeypatch.setattr(browser, "pick", fake_pick)
+    assert (
+        run_session_browser(
+            _console(), store=store, current_key=str(row["session_id"])
+        )
+        is None
+    )
+    assert store.path_for(target).exists()
+    _, notice = seen["outcome"]
+    assert "cannot be deleted" in notice
+
+
+def test_delete_refills_the_page_with_the_next_session(store, monkeypatch) -> None:
+    all_rows = collect_rows(store=store)
+    target = str(all_rows[0]["key"])
+    other = str(all_rows[1]["key"])
+    seen: dict[str, object] = {}
+
+    def fake_pick(console, title, items, **kwargs):
+        seen["title"] = title
+        seen["outcome"] = kwargs["on_delete"](target)
+        return None
+
+    monkeypatch.setattr(browser, "pick", fake_pick)
+    assert run_session_browser(_console(), store=store, limit=1) is None
+    assert "1 of 2" in str(seen["title"])
+    assert not store.path_for(target).exists()
+    remaining, notice = seen["outcome"]
+    values = [item.value for item in remaining if item.selectable]
+    assert values == [other]
+    assert "Deleted session" in notice
+    assert "1 saved session left" in notice
+
+
+def test_session_open_in_another_terminal_cannot_be_deleted(
+    store, monkeypatch
+) -> None:
+    from unboundcode.sessions.manager import SessionKey
+    from unboundcode.sessions.open_lock import (
+        acquire_session_open,
+        release_session_open,
+    )
+
+    rows = collect_rows(store=store)
+    target = str(rows[0]["key"])
+    seen: dict[str, object] = {}
+    handle = acquire_session_open(store.sessions_dir, SessionKey.parse(target))
+    try:
+        def fake_pick(console, title, items, **kwargs):
+            seen["outcome"] = kwargs["on_delete"](target)
+            return None
+
+        monkeypatch.setattr(browser, "pick", fake_pick)
+        assert run_session_browser(_console(), store=store) is None
+        assert store.path_for(target).exists()
+        remaining, notice = seen["outcome"]
+        assert "open in another terminal" in notice
+        assert any(item.value == target for item in remaining)
+    finally:
+        handle.release()
+        release_session_open(SessionKey.parse(target), store.sessions_dir)
+
+
+def test_failed_delete_keeps_the_row_and_shows_a_notice(store, monkeypatch) -> None:
+    rows = collect_rows(store=store)
+    target = str(rows[0]["key"])
+    seen: dict[str, object] = {}
+
+    def broken(value: str) -> bool:
+        raise PermissionError("file is in use")
+
+    monkeypatch.setattr(store, "delete", broken)
+
+    def fake_pick(console, title, items, **kwargs):
+        seen["outcome"] = kwargs["on_delete"](target)
+        return None
+
+    monkeypatch.setattr(browser, "pick", fake_pick)
+    assert run_session_browser(_console(), store=store) is None
+    assert store.path_for(target).exists()
+    remaining, notice = seen["outcome"]
+    assert "Could not delete session" in notice
+    assert any(item.value == target for item in remaining)
+
+
+def test_append_after_delete_does_not_recreate_the_file(store) -> None:
+    rows = collect_rows(store=store)
+    target = str(rows[0]["key"])
+    path = store.path_for(target)
+    assert store.delete(target) is True
+    assert not path.exists()
+
+    assert store.append(target, SessionMessage(role="user", content="late")) == 0
+    assert not path.exists()
+
+    checkpoint = SimpleNamespace(to_dict=lambda: {"id": "late"})
+    store.append_checkpoint(target, checkpoint)
+    assert not path.exists()
+    assert all(str(row["key"]) != target for row in collect_rows(store=store))
 
 
 class _Router:

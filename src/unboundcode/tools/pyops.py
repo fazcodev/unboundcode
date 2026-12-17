@@ -65,6 +65,67 @@ class ToolOpError(RuntimeError):
         self.details = details or {}
 
 
+def _posix_process_table() -> dict[int, int]:
+    """Return ``{pid: ppid}`` for the visible processes on this machine."""
+    table: dict[int, int] = {}
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        try:
+            entries = list(proc_root.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = (entry / "stat").read_text(
+                    encoding="utf-8", errors="replace"
+                )
+                # Fields after the closing parenthesis: state, ppid, ...
+                rest = stat.rsplit(")", 1)[1].split()
+                table[int(entry.name)] = int(rest[1])
+            except (OSError, ValueError, IndexError):
+                continue
+        if table:
+            return table
+    try:
+        completed = subprocess.run(
+            ["ps", "-A", "-o", "pid=,ppid="],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return table
+    for line in completed.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        try:
+            table[int(parts[0])] = int(parts[1])
+        except ValueError:
+            continue
+    return table
+
+
+def _descendant_pids(pid: int) -> set[int]:
+    """Return every live descendant of *pid*, not including *pid*."""
+    children: dict[int, list[int]] = {}
+    for child, parent in _posix_process_table().items():
+        children.setdefault(parent, []).append(child)
+    found: set[int] = set()
+    stack = [pid]
+    while stack:
+        current = stack.pop()
+        for child in children.get(current, ()):
+            if child == pid or child in found:
+                continue
+            found.add(child)
+            stack.append(child)
+    return found
+
+
 def kill_tree(pid: int) -> None:
     """Kill a process and its descendants."""
     if pid <= 0:
@@ -76,27 +137,47 @@ def kill_tree(pid: int) -> None:
             check=False,
         )
         return
-    # Ask politely first so a shell can clean up its own process group, then force it.
-    group = None
+    # Collect descendants before the first signal. A sandboxed command
+    # (bwrap --new-session) or one that calls setsid runs in another process
+    # group; killing only the root group leaves that tree alive, and the
+    # parent exits as soon as it is signalled.
+    descendants = _descendant_pids(pid)
+    own_pid = os.getpid()
     try:
-        group = os.getpgid(pid)
-        os.killpg(group, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
+        own_group = os.getpgrp()
+    except OSError:
+        own_group = -1
+
+    def _targets() -> tuple[set[int], set[int]]:
+        pids = {pid, *descendants}
+        pids.discard(own_pid)
+        groups: set[int] = set()
+        for target in pids:
+            try:
+                group = os.getpgid(target)
+            except OSError:
+                continue
+            if group > 0 and group != own_group:
+                groups.add(group)
+        return pids, groups
+
+    def _send(sig: signal.Signals) -> None:
+        pids, groups = _targets()
+        for group in groups:
+            try:
+                os.killpg(group, sig)
+            except OSError:
+                pass
+        for target in pids:
+            try:
+                os.kill(target, sig)
+            except OSError:
+                pass
+
+    # Ask politely first so processes can clean up, then force the whole tree.
+    _send(signal.SIGTERM)
     time.sleep(0.15)
-    try:
-        if group is not None:
-            os.killpg(group, signal.SIGKILL)
-        else:
-            os.kill(pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
+    _send(signal.SIGKILL)
 
 
 # ── Path and encoding helpers ────────────────────────────────────────────────

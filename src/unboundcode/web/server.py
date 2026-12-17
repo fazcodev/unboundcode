@@ -15,6 +15,7 @@ import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -97,6 +98,32 @@ def _assert_loopback_bind() -> None:
 
 def _static_ok() -> bool:
     return (Path(__file__).parent / "static" / "index.html").is_file()
+
+
+def _webhook_host_allowed(raw_host: str) -> bool:
+    """Allow the configured public webhook hostname on signed ingress paths.
+
+    A tunnel forwards the public Host header to the loopback server. The
+    Host guard must still reject arbitrary hosts, but the exact host in
+    service.public_base_url is expected and safe on the three webhook paths
+    only (they verify signatures and never use a dashboard session).
+    """
+
+    try:
+        public_url = get_settings().service.public_base_url
+    except Exception:  # noqa: BLE001 - invalid settings are handled elsewhere
+        return False
+    if not public_url:
+        return False
+    parsed = urlparse(public_url)
+    expected_host = (parsed.hostname or "").lower()
+    if not expected_host:
+        return False
+    host, port = split_host(raw_host)
+    if host.lower() != expected_host:
+        return False
+    expected_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    return port in (None, expected_port)
 
 
 def _package_version() -> str:
@@ -286,10 +313,14 @@ def create_app(*, dev: bool = False, replay_inbox: bool = True) -> FastAPI:
 
         raw_host = (request.headers.get("host") or "").strip()
         if raw_host and not host_allowed(raw_host):
-            return JSONResponse(
-                status_code=403,
-                content={"error": "Untrusted Host header", "code": "FORBIDDEN"},
-            )
+            # N57: a tunnel forwards the public Host header. The exact
+            # configured public webhook host is valid on webhook ingress only;
+            # every dashboard/API path and every other Host stays rejected.
+            if not (path in webhook_paths and _webhook_host_allowed(raw_host)):
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": "Untrusted Host header", "code": "FORBIDDEN"},
+                )
         # The CLI and cookie names use 127.0.0.1 as the stable origin. Only
         # canonicalize when the Host port is this server's own port, so the
         # Next.js dev proxy (localhost:3000 -> 127.0.0.1:8765) keeps working.

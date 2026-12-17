@@ -25,21 +25,27 @@ import hmac
 import json
 import logging
 import os
-import secrets
 import re
+import secrets
 import socket
 import threading
 import time
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlparse
 
 import httpx
 
-from unboundcode.auth.file_security import restrict_dir_to_owner, restrict_to_owner
+from unboundcode.auth.file_security import (
+    replace_file,
+    restrict_dir_to_owner,
+    restrict_to_owner,
+)
 from unboundcode.reasoning import (
     effort_choices,
     effort_label,
@@ -53,7 +59,68 @@ logger = logging.getLogger(__name__)
 PAIR_TTL_SECONDS = 10 * 60
 DEDUPE_TTL_SECONDS = 10 * 60
 DEDUPE_MAX_ENTRIES = 10_000
+POLL_BACKOFF_BASE_SECONDS = 2.0
+SEND_RETRY_DELAY_SECONDS = 1.0
 PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def _retryable_status(status: int) -> bool:
+    """HTTP statuses where retrying a failed call is safe and useful."""
+
+    return status == 429 or 500 <= status < 600
+
+
+def _retryable_network_error(error: BaseException) -> bool:
+    """Connection failures where the request never reached the server."""
+
+    return isinstance(
+        error,
+        (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout),
+    )
+
+
+def _header_retry_after(response: Any) -> float | None:
+    """Seconds requested by a provider's Retry-After response header."""
+
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("Retry-After") or headers.get("retry-after")
+    except Exception:  # noqa: BLE001 - a fake response may have odd headers
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def _retry_delay(base: float, retry_after: Any = None) -> float:
+    """Keep retry stops short but honor a provider's longer delay up to 30s."""
+
+    try:
+        requested = float(retry_after or 0)
+    except (TypeError, ValueError):
+        requested = 0.0
+    return max(base, min(requested, 30.0)) if requested > 0 else base
+
+
+def is_valid_webhook_url(url: str | None) -> bool:
+    """Generic webhooks must be an absolute http:// or https:// URL."""
+
+    parsed = urlparse(str(url or "").strip())
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def _is_discord_webhook_url(url: str | None) -> bool:
+    host = (urlparse(str(url or "").strip()).hostname or "").lower()
+    return (
+        host == "discord.com"
+        or host.endswith(".discord.com")
+        or host == "discordapp.com"
+        or host.endswith(".discordapp.com")
+    )
 
 
 class ChatMessageRate:
@@ -134,12 +201,150 @@ def _watermark_path() -> Path:
     return Path.home() / ".unboundcode" / "messaging_watermarks.json"
 
 
-def load_poll_watermark(platform: "Platform") -> int:
+def _approvals_path() -> Path:
+    return Path.home() / ".unboundcode" / "messaging_approvals.json"
+
+
+@contextmanager
+def _file_lock(path: Path, timeout: float = 5.0):
+    """Serialize a small read-modify-write across processes.
+
+    The messaging config, poll watermarks, and pairing code are shared by the
+    daemon, web process, and terminals. Reloading before a write is not enough
+    when two processes interleave read and write; an OS lock makes the whole
+    read-modify-write atomic. The lock file is separate from the data file so
+    atomic replace never replaces the lock itself.
+    """
+
+    from unboundcode.service import worker_lock
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    restrict_dir_to_owner(path.parent)
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + timeout
+        while not worker_lock._try_os_lock(descriptor):  # noqa: SLF001
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"timed out waiting for {path.name}")
+            time.sleep(0.025)
+        try:
+            yield
+        finally:
+            worker_lock._release_os_lock(descriptor)  # noqa: SLF001
+    finally:
+        os.close(descriptor)
+
+
+async def _wait_for_polling_lock(
+    platform: "Platform", stop: asyncio.Event, adapter: Any
+) -> Any | None:
+    """Take the daemon polling lock, waiting out a temporary holder (N34).
+
+    A refusal used to end the daemon poller permanently: after an attached
+    terminal (or attach handshake) released the lock, default chats stayed
+    deaf until the daemon restarted. Wait with backoff instead, and keep the
+    holder named in the adapter status while waiting.
+    """
+
+    from unboundcode.messaging_attach import (
+        acquire_polling_lock,
+        last_polling_refusal,
+    )
+
+    while not stop.is_set():
+        lock = acquire_polling_lock(platform, owner="daemon")
+        if lock is not None:
+            return lock
+        try:
+            adapter._last_error = last_polling_refusal(platform) or (
+                f"{platform.value} polling refused: lock held"
+            )
+        except Exception:  # noqa: BLE001 - status is best effort
+            adapter._last_error = f"{platform.value} polling refused"
+        try:
+            await asyncio.sleep(POLL_BACKOFF_BASE_SECONDS)
+        except asyncio.CancelledError:
+            return None
+    return None
+
+
+def _load_approval_entries(path: Path, now: float) -> dict[str, dict[str, Any]]:
+    """Read live daemon approval entries from the shared file (unlocked)."""
+
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    entries: dict[str, dict[str, Any]] = {}
+    for key, value in raw.items():
+        if not isinstance(value, dict):
+            continue
+        try:
+            expires = float(value.get("expires") or 0)
+        except (TypeError, ValueError):
+            continue
+        if expires <= now:
+            continue
+        approved = value.get("approved")
+        entries[str(key).lower()] = {
+            "platform": str(value.get("platform") or ""),
+            "chat_id": str(value.get("chat_id") or ""),
+            "approved": approved if isinstance(approved, bool) else None,
+            "expires": expires,
+        }
+    return entries
+
+
+def _save_approval_entries(
+    path: Path, entries: dict[str, dict[str, Any]]
+) -> None:
+    """Write daemon approval entries atomically, owner-only (unlocked)."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    restrict_dir_to_owner(path.parent)
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(entries), encoding="utf-8")
+    restrict_to_owner(temporary)
+    replace_file(temporary, path)
+
+
+def _watermark_slots(value: Any) -> dict[str, int]:
+    """Normalize one platform's stored watermark to per-credential slots.
+
+    Older files store a bare integer. New files store a map of credential
+    identity to offset, so an old poller that is still running after a token
+    change cannot overwrite the watermark of the new token (N18).
+    """
+
+    slots: dict[str, int] = {}
+    if isinstance(value, dict):
+        for key, offset in value.items():
+            try:
+                slots[str(key)] = max(0, int(offset or 0))
+            except (TypeError, ValueError):
+                continue
+        return slots
+    try:
+        if value is not None:
+            slots[""] = max(0, int(value))
+    except (TypeError, ValueError):
+        pass
+    return slots
+
+
+def load_poll_watermark(platform: "Platform", *, identity: str = "") -> int:
     """Persisted poll offset for one platform (0 = none recorded yet).
 
     Telegram redelivers unacknowledged updates for 24h and Green API
     redelivers undeleted notifications, so a poller that always starts at 0
     replays the whole backlog after every restart (audit finding 4).
+
+    When ``identity`` is given, only that credential's slot is read. A token
+    or instance change therefore starts at 0 even if an old poller wrote its
+    own slot after the reset (N18). Without ``identity`` the highest slot is
+    returned for older callers and tests.
     """
 
     try:
@@ -148,43 +353,101 @@ def load_poll_watermark(platform: "Platform") -> int:
         return 0
     if not isinstance(data, dict):
         return 0
-    try:
-        return max(0, int(data.get(platform.value) or 0))
-    except (TypeError, ValueError):
-        return 0
+    raw = data.get(platform.value)
+    if isinstance(raw, dict):
+        slots = _watermark_slots(raw)
+        if identity:
+            if identity in slots:
+                return slots[identity]
+            # A legacy slot written without an identity (old code/tests)
+            # belongs to the current credential until an identity slot exists.
+            return slots.get("", 0)
+        return max(slots.values(), default=0)
+    if identity:
+        # A legacy bare integer predates credential identities. Treat it as
+        # matching any identity; configure_* resets it when credentials change.
+        slots = _watermark_slots(raw)
+        return max(slots.values(), default=0)
+    return _watermark_slots(raw).get("", 0)
 
 
-def save_poll_watermark(platform: "Platform", offset: int) -> None:
+def save_poll_watermark(
+    platform: "Platform", offset: int, *, identity: str = ""
+) -> None:
     """Advance one platform's persisted poll offset (best effort)."""
 
     path = _watermark_path()
     try:
-        data: dict[str, Any] = {}
-        try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-        except (OSError, ValueError):
-            pass
-        current = 0
-        try:
-            current = max(0, int(data.get(platform.value) or 0))
-        except (TypeError, ValueError):
-            pass
-        if int(offset) <= current:
-            return
-        data[platform.value] = int(offset)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        restrict_dir_to_owner(path.parent)
-        # R3: per-pid temp name so two pollers cannot clobber each other's
-        # temp file mid-write (the read-modify-write itself is unlocked, but
-        # a lost update only costs a replay; a torn file would lose both).
-        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        temporary.write_text(json.dumps(data), encoding="utf-8")
-        restrict_to_owner(temporary)
-        os.replace(temporary, path)
-    except OSError:
+        with _file_lock(path.with_name(path.name + ".lock")):
+            data: dict[str, Any] = {}
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except (OSError, ValueError):
+                pass
+            raw = data.get(platform.value)
+            if isinstance(raw, dict):
+                slots = _watermark_slots(raw)
+            else:
+                legacy = _watermark_slots(raw)
+                if legacy and not identity:
+                    slots = legacy
+                elif legacy:
+                    # A legacy value has no credential identity. Let the
+                    # current credential take it over, and keep the value
+                    # visible to callers that do not pass an identity.
+                    slots = {"": legacy.get("", 0)}
+                else:
+                    slots = {}
+            slot = identity if identity else ""
+            current = slots.get(slot, 0)
+            # A different credential's slot is never modified here, so an old
+            # poller cannot undo a reset for the new credential (N18).
+            if int(offset) <= current:
+                return
+            slots[slot] = int(offset)
+            # When taking over a legacy value for an identity, keep the legacy
+            # value for no-identity readers only if it is the same stream.
+            data[platform.value] = slots
+            path.parent.mkdir(parents=True, exist_ok=True)
+            restrict_dir_to_owner(path.parent)
+            # R3: per-pid temp name so two pollers cannot clobber each other's
+            # temp file mid-write. N5: the OS lock also makes the
+            # read-modify-write atomic, so two platforms cannot lose each
+            # other's watermark update.
+            temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            temporary.write_text(json.dumps(data), encoding="utf-8")
+            restrict_to_owner(temporary)
+            replace_file(temporary, path)
+    except (OSError, TimeoutError):
         # A lost watermark only costs a replay next restart; never crash poll.
+        pass
+
+
+def reset_poll_watermark(platform: "Platform") -> None:
+    """Forget one platform's persisted offset (best effort).
+
+    N3: a new Telegram bot token or Green API instance has a new update /
+    receipt sequence. Keeping the old watermark would start the new poller
+    past every new message.
+    """
+
+    path = _watermark_path()
+    try:
+        with _file_lock(path.with_name(path.name + ".lock")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return
+            if not isinstance(data, dict) or platform.value not in data:
+                return
+            data.pop(platform.value, None)
+            temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            temporary.write_text(json.dumps(data), encoding="utf-8")
+            restrict_to_owner(temporary)
+            replace_file(temporary, path)
+    except (OSError, TimeoutError):
         pass
 
 
@@ -195,18 +458,19 @@ def create_pair_code(ttl: int = PAIR_TTL_SECONDS) -> str:
     path = _pair_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     restrict_dir_to_owner(path.parent)
-    temporary = path.with_name(f"{path.name}.tmp")
-    temporary.write_text(
-        json.dumps(
-            {
-                "digest": hashlib.sha256(code.encode()).hexdigest(),
-                "expires_at": time.time() + max(30, ttl),
-            }
-        ),
-        encoding="utf-8",
-    )
-    restrict_to_owner(temporary)
-    os.replace(temporary, path)
+    with _file_lock(path.with_name(path.name + ".lock")):
+        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        temporary.write_text(
+            json.dumps(
+                {
+                    "digest": hashlib.sha256(code.encode()).hexdigest(),
+                    "expires_at": time.time() + max(30, ttl),
+                }
+            ),
+            encoding="utf-8",
+        )
+        restrict_to_owner(temporary)
+        replace_file(temporary, path)
     return code
 
 
@@ -215,25 +479,29 @@ def consume_pair_code(code: str) -> bool:
 
     path = _pair_path()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        with _file_lock(path.with_name(path.name + ".lock")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return False
+            if not isinstance(data, dict):
+                return False
+            try:
+                expires = float(data.get("expires_at", 0))
+            except (TypeError, ValueError):
+                expires = 0
+            provided = hashlib.sha256(code.strip().upper().encode()).hexdigest()
+            expected = str(data.get("digest") or "")
+            valid = bool(expected) and hmac.compare_digest(provided, expected)
+            if not valid or expires < time.time():
+                return False
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            return True
+    except (OSError, TimeoutError):
         return False
-    if not isinstance(data, dict):
-        return False
-    try:
-        expires = float(data.get("expires_at", 0))
-    except (TypeError, ValueError):
-        expires = 0
-    provided = hashlib.sha256(code.strip().upper().encode()).hexdigest()
-    expected = str(data.get("digest") or "")
-    valid = bool(expected) and hmac.compare_digest(provided, expected)
-    if not valid or expires < time.time():
-        return False
-    try:
-        path.unlink()
-    except OSError:
-        pass
-    return True
 
 
 def available_chat_providers() -> list[str]:
@@ -311,27 +579,30 @@ def chat_model_choice(settings: Any | None = None) -> tuple[str, str]:
 def _write_chat_model_setting(provider: str, model: str, effort: str = "") -> None:
     """Save or clear the chat model and effort in YAML, keeping other keys."""
 
-    from unboundcode.onboarding import load_config, save_config
+    from unboundcode.onboarding import get_config_path, load_config, save_config
 
-    data = load_config()
-    section = data.get("messaging")
-    if not isinstance(section, dict):
-        section = {}
-    if provider and model:
-        section["chat_provider"] = provider
-        section["chat_model"] = model
-    else:
-        section.pop("chat_provider", None)
-        section.pop("chat_model", None)
-    if effort:
-        section["chat_effort"] = effort
-    else:
-        section.pop("chat_effort", None)
-    if section:
-        data["messaging"] = section
-    else:
-        data.pop("messaging", None)
-    save_config(data)
+    config_path = get_config_path()
+    lock_path = config_path.with_name(config_path.name + ".lock")
+    with _file_lock(lock_path):
+        data = load_config()
+        section = data.get("messaging")
+        if not isinstance(section, dict):
+            section = {}
+        if provider and model:
+            section["chat_provider"] = provider
+            section["chat_model"] = model
+        else:
+            section.pop("chat_provider", None)
+            section.pop("chat_model", None)
+        if effort:
+            section["chat_effort"] = effort
+        else:
+            section.pop("chat_effort", None)
+        if section:
+            data["messaging"] = section
+        else:
+            data.pop("messaging", None)
+        save_config(data)
 
 
 def set_chat_model_choice(provider: str, model: str) -> None:
@@ -477,6 +748,11 @@ class MessagingAdapter(ABC):
         """Return human-readable setup instructions."""
         ...
 
+    def poll_identity(self) -> str:
+        """Stable ID for this adapter's poll stream (N18), never the secret."""
+
+        return ""
+
 
 # ── Telegram Adapter ───────────────────────────────────
 
@@ -484,10 +760,10 @@ class TelegramAdapter(MessagingAdapter):
     """Telegram Bot API adapter.
 
     Setup:
-    1. Message @ BotFather on Telegram -> /newbot
+    1. Message @BotFather on Telegram -> /newbot
     2. Copy the bot token
-    3. Run: unboundcode messaging setup telegram - -token YOUR_BOT_TOKEN
-    4. Start the bot: it will set up a webhook automatically
+    3. Run: unboundcode messaging setup telegram
+    4. Run: unboundcode messaging pair and send /pair <code> to the bot
 
     Or set env var: UNBOUNDCODE_TELEGRAM_BOT_TOKEN
     """
@@ -496,12 +772,15 @@ class TelegramAdapter(MessagingAdapter):
     API_BASE = "https://api.telegram.org/bot{token}"
 
     def __init__(self, bot_token: str | None = None, webhook_secret: str = ""):
-        self.bot_token = bot_token or os.environ.get(
-            "UNBOUNDCODE_TELEGRAM_BOT_TOKEN", "")
-        self.webhook_secret = webhook_secret
+        self.bot_token = str(
+            bot_token or os.environ.get("UNBOUNDCODE_TELEGRAM_BOT_TOKEN", "")
+            or ""
+        ).strip()
+        self.webhook_secret = str(webhook_secret or "").strip()
         self._allowed_chat_ids: set[str] = set()
         self._http: httpx.AsyncClient | None = None
         self._last_error = ""
+        self._last_api_error = ""
         # Polling dedupe lives on the adapter that polls (audit finding 1):
         # start_polling referenced self.dedupe, which only Messenger had, so
         # the first real update crashed the loop forever.
@@ -519,19 +798,27 @@ class TelegramAdapter(MessagingAdapter):
     def is_configured(self) -> bool:
         return bool(self.bot_token)
 
+    def poll_identity(self) -> str:
+        if not self.bot_token:
+            return ""
+        return hashlib.sha256(
+            f"telegram:{self.bot_token}".encode()
+        ).hexdigest()[:16]
+
     def get_setup_instructions(self) -> str:
         return """Telegram Bot Setup:
 1. Open Telegram and search for @ BotFather
-2. Send / newbot and follow the prompts
-3. Copy the bot token(looks like 123456: ABC-DEF...)
+2. Send /newbot and follow the prompts
+3. Copy the bot token (looks like 123456: ABC-DEF...)
 4. Run: unboundcode messaging setup telegram
-5. Paste the token when prompted
+5. Run: unboundcode messaging pair, then send /pair <code> to the bot
 
-The bot will automatically:
-- Accept / start to register your chat
-- Accept / task < description > to submit tasks
-- Accept / status to check daemon status
-- Send you notifications when tasks complete"""
+The bot accepts:
+- /pair <code> to pair your private chat
+- /task <description> to submit tasks (when enabled)
+- /status to check daemon status
+- Free-form chat messages
+- Notifications when tasks complete"""
 
     def _safe_error(self, error: Any) -> str:
         """Never echo the bot token embedded in a Telegram API URL."""
@@ -550,15 +837,112 @@ The bot will automatically:
                 resp = await client.post(url, json=data)
             else:
                 resp = await client.get(url)
-            resp.raise_for_status()
-            result = resp.json()
+            status = int(getattr(resp, "status_code", 200) or 200)
+            try:
+                result = resp.json()
+            except ValueError:
+                result = None
+            if not 200 <= status < 300:
+                detail: Any = None
+                if isinstance(result, dict):
+                    detail = result.get("description") or result
+                if not detail:
+                    detail = f"HTTP {status}"
+                safe = self._safe_error(detail)
+                self._last_api_error = safe
+                logger.error(f"Telegram API call failed ({method}): {safe}")
+                failure: dict[str, Any] = {
+                    "ok": False,
+                    "error": safe,
+                    "http_status": status,
+                    "description": str(detail),
+                }
+                if (
+                    isinstance(result, dict)
+                    and result.get("error_code") is not None
+                ):
+                    failure["error_code"] = result.get("error_code")
+                if isinstance(result, dict):
+                    parameters = result.get("parameters")
+                    if isinstance(parameters, dict) and parameters.get(
+                        "retry_after"
+                    ) is not None:
+                        failure["retry_after"] = parameters.get("retry_after")
+                return failure
+            if not isinstance(result, dict):
+                raise ValueError("Telegram API returned an invalid response")
             if not result.get("ok"):
+                self._last_api_error = self._safe_error(
+                    result.get("description") or result
+                )
                 logger.error(f"Telegram API error: {self._safe_error(result)}")
+            else:
+                self._last_api_error = ""
             return result
         except Exception as e:
             safe = self._safe_error(e)
+            self._last_api_error = safe
             logger.error(f"Telegram API call failed ({method}): {safe}")
-            return {"ok": False, "error": safe}
+            failure = {"ok": False, "error": safe}
+            if _retryable_network_error(e):
+                failure["retryable"] = True
+            return failure
+
+    @staticmethod
+    def _parse_mode_error(result: dict[str, Any]) -> bool:
+        if result.get("ok"):
+            return False
+        code = result.get("error_code", result.get("http_status", 0))
+        try:
+            code_int = int(code or 0)
+        except (TypeError, ValueError):
+            code_int = 0
+        detail = str(
+            result.get("description") or result.get("error") or ""
+        ).lower()
+        return code_int == 400 and any(
+            marker in detail for marker in ("parse", "entities", "markup")
+        )
+
+    @staticmethod
+    def _retryable_failure(result: dict[str, Any]) -> bool:
+        if result.get("ok"):
+            return False
+        if result.get("retryable"):
+            return True
+        code = result.get("error_code", result.get("http_status", 0))
+        try:
+            code_int = int(code or 0)
+        except (TypeError, ValueError):
+            code_int = 0
+        return _retryable_status(code_int)
+
+    async def _send_message_request(self, data: dict[str, Any]) -> dict:
+        """Send one message; retry transient faults and bad Markdown once."""
+        current = dict(data)
+        result: dict[str, Any] = {"ok": False}
+        for attempt in range(2):
+            result = await self._api_call("sendMessage", current)
+            if (
+                not result.get("ok")
+                and "parse_mode" in current
+                and self._parse_mode_error(result)
+            ):
+                current = {
+                    key: value
+                    for key, value in current.items()
+                    if key != "parse_mode"
+                }
+                result = await self._api_call("sendMessage", current)
+            if result.get("ok") or not self._retryable_failure(result):
+                return result
+            if attempt == 0:
+                await asyncio.sleep(
+                    _retry_delay(
+                        SEND_RETRY_DELAY_SECONDS, result.get("retry_after")
+                    )
+                )
+        return result
 
     async def set_webhook(
         self, webhook_url: str, secret_token: str | None = None
@@ -596,29 +980,18 @@ The bot will automatically:
         if msg.reply_to_message_id:
             data["reply_to_message_id"] = msg.reply_to_message_id
 
-        # Telegram has a 4096 char limit — split long messages
-        if len(msg.text) > 4000:
-            chunks = _split_message(msg.text, 4000)
-            for chunk in chunks:
-                data["text"] = chunk
-                result = await self._api_call("sendMessage", data)
-                if not result.get("ok"):
-                    # Retry without parse_mode (bad Markdown is common)
-                    if "parse_mode" in data:
-                        plain = dict(data)
-                        del plain["parse_mode"]
-                        plain["text"] = chunk
-                        result = await self._api_call("sendMessage", plain)
-                    if not result.get("ok"):
-                        return False
-            return True
-
-        result = await self._api_call("sendMessage", data)
-        if not result.get("ok") and "parse_mode" in data:
-            # Retry without parse_mode — bad Markdown causes 400
-            plain = {k: v for k, v in data.items() if k != "parse_mode"}
-            result = await self._api_call("sendMessage", plain)
-        return result.get("ok", False)
+        # Telegram has a 4096 UTF-16-unit limit. Split on that measure; only
+        # the first chunk quotes the triggering message (N60).
+        chunks = _split_message(msg.text, 4000)
+        for index, chunk in enumerate(chunks):
+            chunk_data = dict(data)
+            chunk_data["text"] = chunk
+            if index > 0:
+                chunk_data.pop("reply_to_message_id", None)
+            result = await self._send_message_request(chunk_data)
+            if not result.get("ok"):
+                return False
+        return True
 
     async def send_with_buttons(
         self, chat_id: str, text: str, buttons: list[list[dict[str, str]]],
@@ -636,8 +1009,8 @@ The bot will automatically:
         }
         if parse_mode:
             data["parse_mode"] = parse_mode
-        result = await self._api_call("sendMessage", data)
-        return result.get("ok", False)
+        result = await self._send_message_request(data)
+        return bool(result.get("ok", False))
 
     async def handle_webhook(self, payload: dict) -> IncomingMessage | None:
         """Parse a Telegram webhook update."""
@@ -651,15 +1024,20 @@ The bot will automatically:
 
         chat = message.get("chat", {})
         sender = message.get("from", {})
+        first_name = str(sender.get("first_name", "") or "")
+        last_name = str(sender.get("last_name", "") or "")
+        try:
+            timestamp = float(message.get("date", time.time()))
+        except (TypeError, ValueError):
+            timestamp = time.time()
 
         return IncomingMessage(
             platform=Platform.TELEGRAM,
             chat_id=str(chat.get("id", "")),
             sender_id=str(sender.get("id", "")),
-            sender_name=sender.get("first_name", "") +
-            " " + sender.get("last_name", ""),
+            sender_name=f"{first_name} {last_name}".strip(),
             text=text,
-            timestamp=message.get("date", time.time()),
+            timestamp=timestamp,
             raw=payload,
             message_id=str(message.get("message_id", "")),
             chat_type=str(chat.get("type", "") or ""),
@@ -679,7 +1057,9 @@ The bot will automatically:
         """
         params: dict[str, Any] = {
             "timeout": timeout,
-            "allowed_updates": ["message", "callback_query"],
+            # Telegram expects a JSON-serialized list. Passing a Python list
+            # with httpx repeats the key and can filter out messages (N14).
+            "allowed_updates": json.dumps(["message", "callback_query"]),
         }
         if offset:
             params["offset"] = offset
@@ -695,14 +1075,20 @@ The bot will automatically:
             resp.raise_for_status()
             data = resp.json()
             if data.get("ok"):
+                self._last_api_error = ""
                 return data.get("result", [])
-            logger.error(f"getUpdates error: {self._safe_error(data)}")
+            error = self._safe_error(data.get("description") or data)
+            self._last_api_error = error
+            logger.error(f"getUpdates error: {error}")
             return []
         except httpx.ReadTimeout:
             # Normal — long-poll expired with no updates
+            self._last_api_error = ""
             return []
         except Exception as e:
-            logger.error(f"getUpdates failed: {self._safe_error(e)}")
+            safe = self._safe_error(e)
+            self._last_api_error = safe
+            logger.error(f"getUpdates failed: {safe}")
             return []
 
     async def start_polling(
@@ -724,12 +1110,11 @@ The bot will automatically:
         _stop = shutdown_event or asyncio.Event()
 
         # Plan D1: only one process may poll this bot token at a time.
-        # R4: identify as the daemon so refusal messages name the real holder.
-        from unboundcode.messaging_attach import acquire_polling_lock
-
-        lock = acquire_polling_lock(self.platform, owner="daemon")
+        # N34: wait while an attached terminal holds the lock, then resume.
+        lock = await _wait_for_polling_lock(self.platform, _stop, self)
         if lock is None:
             return
+        self._last_error = ""
 
         # Must delete any active webhook — Telegram won't return updates
         # via getUpdates while a webhook is set
@@ -750,21 +1135,48 @@ The bot will automatically:
         # does not replay up to 24h of already-acknowledged updates. On the
         # first ever run there is no watermark: drain the backlog once
         # instead of processing messages sent before the bot was watched.
-        offset = load_poll_watermark(self.platform)
+        identity = self.poll_identity()
+        offset = load_poll_watermark(self.platform, identity=identity)
         if not offset:
+            # First run: drain old updates before live processing. Retry a
+            # failed drain instead of falling through, because falling through
+            # would process the stale backlog as if it were new (N47 follow-up).
+            drain_errors = 0
             try:
-                for _ in range(20):
-                    backlog = await self.get_updates(offset=0, timeout=0)
-                    if not backlog:
+                while not _stop.is_set():
+                    try:
+                        offset = await self._drain_backlog(
+                            offset, identity, _stop
+                        )
+                        self._last_error = ""
                         break
-                    offset = max(
-                        int(u.get("update_id") or 0) for u in backlog
-                    ) + 1
-                if offset:
-                    save_poll_watermark(self.platform, offset)
-            except Exception:  # noqa: BLE001 - a failed drain must not block polling
-                logger.warning("telegram backlog drain failed; polling from 0")
-                offset = 0
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:  # noqa: BLE001
+                        drain_errors += 1
+                        safe = self._safe_error(error)
+                        logger.warning(
+                            "telegram backlog drain failed: %s", safe
+                        )
+                        if "webhook" in safe.lower():
+                            # A failed startup deleteWebhook left a webhook
+                            # active; retry it or the drain retries 409 forever.
+                            try:
+                                await self.delete_webhook()
+                            except Exception:  # noqa: BLE001
+                                pass
+                        recovered = load_poll_watermark(
+                            self.platform, identity=identity
+                        )
+                        offset = max(offset, recovered)
+                        self._last_error = f"telegram backlog drain: {safe}"
+                        backoff = min(
+                            POLL_BACKOFF_BASE_SECONDS ** drain_errors, 30
+                        )
+                        await asyncio.sleep(backoff)
+            except asyncio.CancelledError:
+                lock.release()
+                raise
         consecutive_errors = 0
         max_backoff = 30
         _pending_tasks: set[asyncio.Task] = set()
@@ -772,7 +1184,12 @@ The bot will automatically:
         while not _stop.is_set():
             try:
                 updates = await self.get_updates(offset=offset, timeout=25)
+                if not updates and self._last_api_error:
+                    # N15: getUpdates used to swallow API errors, so the
+                    # backoff/status branch below was dead code.
+                    raise RuntimeError(self._last_api_error)
                 consecutive_errors = 0  # Reset on success
+                self._last_error = ""
 
                 for update in updates:
                     update_id = update.get("update_id", 0)
@@ -824,7 +1241,7 @@ The bot will automatically:
 
                 # Persist the watermark after each batch so a restart resumes
                 # here instead of replaying acknowledged updates (finding 4).
-                save_poll_watermark(self.platform, offset)
+                save_poll_watermark(self.platform, offset, identity=identity)
 
                 # Small sleep between polls to avoid hammering
                 await asyncio.sleep(interval)
@@ -836,7 +1253,17 @@ The bot will automatically:
                 consecutive_errors += 1
                 safe = self._safe_error(e)
                 self._last_error = f"telegram polling: {safe}"
-                backoff = min(2 ** consecutive_errors, max_backoff)
+                if "webhook" in safe.lower():
+                    # A startup deleteWebhook can fail while the network is
+                    # down. Retry it so a stale webhook does not cause 409
+                    # conflicts forever after connectivity returns.
+                    try:
+                        await self.delete_webhook()
+                    except Exception:  # noqa: BLE001 - retried on next error
+                        pass
+                backoff = min(
+                    POLL_BACKOFF_BASE_SECONDS ** consecutive_errors, max_backoff
+                )
                 logger.error(
                     f"Polling error (retry in {backoff}s): {safe}"
                 )
@@ -865,6 +1292,38 @@ The bot will automatically:
             lock.release()
         logger.info("Telegram polling stopped")
 
+    async def _drain_backlog(
+        self, offset: int, identity: str, stop: asyncio.Event
+    ) -> int:
+        """Discard queued updates on a first run, persisting progress (N22).
+
+        A network/API failure raises after saving the progress so start_polling
+        can retry the drain without processing stale updates as live.
+        """
+
+        for _ in range(20):
+            if stop.is_set():
+                break
+            try:
+                backlog = await self.get_updates(offset=offset, timeout=0)
+                if not backlog and self._last_api_error:
+                    raise RuntimeError(self._last_api_error)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if offset:
+                    save_poll_watermark(
+                        self.platform, offset, identity=identity
+                    )
+                raise
+            if not backlog:
+                break
+            offset = max(
+                int(update.get("update_id") or 0) for update in backlog
+            ) + 1
+            save_poll_watermark(self.platform, offset, identity=identity)
+        return offset
+
     @staticmethod
     async def _safe_process(messenger: Any, msg: Any) -> None:
         """Process a message safely, catching all errors."""
@@ -882,7 +1341,6 @@ The bot will automatically:
             chat = callback.get("message", {}).get("chat", {})
             chat_id = str(chat.get("id", ""))
             sender = callback.get("from", {})
-            chat_type = str(chat.get("type", "") or "")
 
             # Answer the callback to remove "loading" animation
             await self._api_call("answerCallbackQuery", {
@@ -900,6 +1358,7 @@ The bot will automatically:
                 sender_name=sender.get("first_name", ""),
                 text=data,  # The callback_data becomes the message text
                 raw=callback,
+                chat_type=str(chat.get("type", "") or ""),
             )
             await messenger.process_and_reply(msg)
         except Exception as e:
@@ -929,6 +1388,7 @@ class WhatsAppAdapter(MessagingAdapter):
 
     platform = Platform.WHATSAPP
     TWILIO_API = "https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json"
+    TWILIO_ACCOUNT_API = "https://api.twilio.com/2010-04-01/Accounts/{sid}.json"
 
     def __init__(
         self,
@@ -936,14 +1396,24 @@ class WhatsAppAdapter(MessagingAdapter):
         auth_token: str | None = None,
         from_number: str | None = None,
     ):
-        self.account_sid = account_sid or os.environ.get(
-            "UNBOUNDCODE_TWILIO_ACCOUNT_SID", "")
-        self.auth_token = auth_token or os.environ.get(
-            "UNBOUNDCODE_TWILIO_AUTH_TOKEN", "")
-        self.from_number = from_number or os.environ.get(
-            "UNBOUNDCODE_TWILIO_WHATSAPP_FROM", "whatsapp:+14155238886"
-        )
+        self.account_sid = str(
+            account_sid or os.environ.get("UNBOUNDCODE_TWILIO_ACCOUNT_SID", "")
+            or ""
+        ).strip()
+        self.auth_token = str(
+            auth_token or os.environ.get("UNBOUNDCODE_TWILIO_AUTH_TOKEN", "")
+            or ""
+        ).strip()
+        raw_from = str(
+            from_number
+            or os.environ.get("UNBOUNDCODE_TWILIO_WHATSAPP_FROM", "")
+            or "+14155238886"
+        ).strip()
+        if raw_from.lower().startswith("whatsapp:"):
+            raw_from = raw_from[len("whatsapp:"):].strip()
+        self.from_number = f"whatsapp:{raw_from or '+14155238886'}"
         self._http: httpx.AsyncClient | None = None
+        self._last_error = ""
 
     async def _client(self) -> httpx.AsyncClient:
         if self._http is None or self._http.is_closed:
@@ -953,6 +1423,47 @@ class WhatsAppAdapter(MessagingAdapter):
     def is_configured(self) -> bool:
         return bool(self.account_sid and self.auth_token)
 
+    def _safe_error(self, error: Any) -> str:
+        """Never echo the Twilio auth token if it appears in an error."""
+
+        text = str(error)
+        if self.auth_token:
+            text = text.replace(self.auth_token, "<redacted>")
+        return text
+
+    async def get_account(self) -> dict:
+        """Verify the Account SID and Auth Token with Twilio."""
+
+        client = await self._client()
+        url = self.TWILIO_ACCOUNT_API.format(sid=self.account_sid)
+        try:
+            resp = await client.get(
+                url, auth=(self.account_sid, self.auth_token)
+            )
+        except Exception as error:  # noqa: BLE001 - setup reports a safe message
+            self._last_error = (
+                f"Twilio API error: {type(error).__name__}"
+            )
+            logger.error(
+                "Twilio account check failed: %s", self._safe_error(error)
+            )
+            return {}
+        if int(getattr(resp, "status_code", 0) or 0) != 200:
+            self._last_error = (
+                f"Twilio API error: HTTP {getattr(resp, 'status_code', 0)}"
+            )
+            logger.error(self._last_error)
+            return {}
+        try:
+            result = resp.json()
+        except ValueError:
+            result = None
+        if not isinstance(result, dict):
+            self._last_error = "Twilio API returned an invalid response"
+            return {}
+        self._last_error = ""
+        return result
+
     def get_setup_instructions(self) -> str:
         return """WhatsApp (Twilio) Setup:
 1. Sign up at https://www.twilio.com
@@ -960,11 +1471,12 @@ class WhatsAppAdapter(MessagingAdapter):
 3. Follow the sandbox instructions to link your phone
 4. Get your Account SID and Auth Token from the dashboard
 5. Run: unboundcode messaging setup whatsapp
-6. Enter your credentials when prompted
+6. Set the Twilio webhook URL to /api/messaging/whatsapp/webhook
+7. Run: unboundcode messaging pair, then send /pair <code> from WhatsApp
 
 For production:
 - Apply for a WhatsApp Business number through Twilio
-- Set up a webhook URL for incoming messages"""
+- Set up a public HTTPS webhook URL"""
 
     async def send(self, msg: OutgoingMessage) -> bool:
         """Send a WhatsApp message via Twilio."""
@@ -972,29 +1484,57 @@ For production:
         url = self.TWILIO_API.format(sid=self.account_sid)
 
         # Ensure the 'to' number has the whatsapp: prefix
-        to_number = msg.chat_id
-        if not to_number.startswith("whatsapp:"):
+        to_number = str(msg.chat_id or "").strip()
+        if not to_number.lower().startswith("whatsapp:"):
             to_number = f"whatsapp:{to_number}"
 
-        data = {
-            "From": self.from_number,
-            "To": to_number,
-            "Body": msg.text,
-        }
-
-        try:
-            resp = await client.post(
-                url,
-                data=data,
-                auth=(self.account_sid, self.auth_token),
-            )
-            if resp.status_code in (200, 201):
-                return True
-            logger.error(f"Twilio API error: {resp.status_code} {resp.text}")
-            return False
-        except Exception as e:
-            logger.error(f"WhatsApp send failed: {e}")
-            return False
+        # N23: Twilio WhatsApp rejects bodies over 1600 characters. Split so
+        # long task results and replies arrive instead of failing the send.
+        for chunk in _split_message(msg.text, 1500):
+            data = {
+                "From": self.from_number,
+                "To": to_number,
+                "Body": chunk,
+            }
+            resp = None
+            for attempt in range(2):
+                try:
+                    resp = await client.post(
+                        url,
+                        data=data,
+                        auth=(self.account_sid, self.auth_token),
+                    )
+                except Exception as e:
+                    if attempt == 0 and _retryable_network_error(e):
+                        await asyncio.sleep(SEND_RETRY_DELAY_SECONDS)
+                        continue
+                    logger.error("WhatsApp send failed: %s", self._safe_error(e))
+                    self._last_error = (
+                        f"WhatsApp send failed: {type(e).__name__}"
+                    )
+                    return False
+                if attempt == 0 and _retryable_status(resp.status_code):
+                    await asyncio.sleep(
+                        _retry_delay(
+                            SEND_RETRY_DELAY_SECONDS,
+                            _header_retry_after(resp),
+                        )
+                    )
+                    continue
+                break
+            if resp is None:
+                self._last_error = "WhatsApp send failed"
+                return False
+            if resp.status_code not in (200, 201):
+                logger.error(
+                    "Twilio API error: %s %s",
+                    resp.status_code,
+                    self._safe_error(resp.text)[:300],
+                )
+                self._last_error = f"Twilio API error: HTTP {resp.status_code}"
+                return False
+            self._last_error = ""
+        return True
 
     async def handle_webhook(self, payload: dict) -> IncomingMessage | None:
         """Parse a Twilio WhatsApp webhook."""
@@ -1067,14 +1607,21 @@ class WhatsAppGreenAPIAdapter(MessagingAdapter):
         api_token: str | None = None,
         owner_phone: str | None = None,
     ):
-        self.instance_id = instance_id or os.environ.get(
-            "UNBOUNDCODE_GREEN_API_INSTANCE_ID", "")
-        self.api_token = api_token or os.environ.get(
-            "UNBOUNDCODE_GREEN_API_TOKEN", "")
+        self.instance_id = str(
+            instance_id
+            or os.environ.get("UNBOUNDCODE_GREEN_API_INSTANCE_ID", "")
+            or ""
+        ).strip()
+        self.api_token = str(
+            api_token or os.environ.get("UNBOUNDCODE_GREEN_API_TOKEN", "")
+            or ""
+        ).strip()
         # phone number of the owner (for auto-registration)
-        self.owner_phone = owner_phone or ""
+        self.owner_phone = str(owner_phone or "").strip()
         self._http: httpx.AsyncClient | None = None
         self._polling = False
+        self._last_error = ""
+        self._last_api_error = ""
         # Same fix as TelegramAdapter (audit finding 1): the polling loop
         # dedupes on this adapter-owned cache.
         self.dedupe = BoundedMessageCache()
@@ -1091,6 +1638,13 @@ class WhatsAppGreenAPIAdapter(MessagingAdapter):
     def is_configured(self) -> bool:
         return bool(self.instance_id and self.api_token)
 
+    def poll_identity(self) -> str:
+        if not self.instance_id:
+            return ""
+        return hashlib.sha256(
+            f"whatsapp-green:{self.instance_id}".encode()
+        ).hexdigest()[:16]
+
     def get_setup_instructions(self) -> str:
         return """WhatsApp (Green API) Setup — FREE, 3 steps:
 
@@ -1098,7 +1652,7 @@ class WhatsAppGreenAPIAdapter(MessagingAdapter):
 2. Create an instance → Settings → Scan QR code with your WhatsApp
 3. Copy your Instance ID and API Token from the dashboard
 4. Run: unboundcode messaging setup whatsapp
-5. Done! Send "hello" to any chat from your WhatsApp.
+5. Run: unboundcode messaging pair, then send /pair <code> from WhatsApp
 
 Your personal WhatsApp number becomes the bot.
 No Twilio, no business account, no monthly fees."""
@@ -1114,18 +1668,57 @@ No Twilio, no business account, no monthly fees."""
     async def _api_call(self, method: str, data: dict | None = None) -> dict:
         """Make a Green API call."""
         client = await self._client()
-        url = f"{self.api_url}/{method}/{self.api_token}"
+        # N39: deleteNotification requires DELETE and puts the API token
+        # before the receipt id. The generic GET URL put the receipt before
+        # the token, so real receipts were never acknowledged.
+        is_delete = method.startswith("deleteNotification/")
+        if is_delete:
+            receipt = method.split("/", 1)[1]
+            url = f"{self.api_url}/deleteNotification/{self.api_token}/{receipt}"
+        else:
+            url = f"{self.api_url}/{method}/{self.api_token}"
         try:
-            if data:
+            if is_delete:
+                resp = await client.delete(url)
+            elif data:
                 resp = await client.post(url, json=data)
             else:
                 resp = await client.get(url)
             resp.raise_for_status()
-            return resp.json()
+            status = int(getattr(resp, "status_code", 200) or 200)
+            content = getattr(resp, "content", None)
+            # N45: receiveNotification returns an empty response (or 204)
+            # when the queue is empty. Parsing it as JSON raised and made a
+            # healthy idle poll look like a network failure.
+            if status == 204 or (
+                content is not None and not content.strip()
+            ):
+                result: Any = {}
+            else:
+                result = resp.json()
+            if result is None:
+                result = {}
+            if isinstance(result, dict) and "error" in result:
+                self._last_api_error = self._safe_error(result.get("error"))
+            else:
+                self._last_api_error = ""
+            return result
         except Exception as e:
             safe = self._safe_error(e)
+            self._last_api_error = safe
             logger.error(f"Green API call failed ({method}): {safe}")
-            return {"error": safe}
+            failure: dict[str, Any] = {"error": safe}
+            status_code = 0
+            if isinstance(e, httpx.HTTPStatusError):
+                response = getattr(e, "response", None)
+                status_code = int(getattr(response, "status_code", 0) or 0)
+            if _retryable_network_error(e) or _retryable_status(status_code):
+                failure["retryable"] = True
+            if isinstance(e, httpx.HTTPStatusError):
+                retry_after = _header_retry_after(getattr(e, "response", None))
+                if retry_after is not None:
+                    failure["retry_after"] = retry_after
+            return failure
 
     async def get_state(self) -> dict:
         """Check if the WhatsApp instance is connected."""
@@ -1134,17 +1727,34 @@ No Twilio, no business account, no monthly fees."""
     async def send(self, msg: OutgoingMessage) -> bool:
         """Send a WhatsApp message via Green API."""
         # Green API wants chatId like: 1234567890@c.us (personal) or ...@g.us (group)
-        chat_id = msg.chat_id
+        chat_id = msg.chat_id.strip()
         if "@" not in chat_id:
             # Strip any non-digit chars and add @c.us
             digits = "".join(c for c in chat_id if c.isdigit())
+            if not digits:
+                self._last_error = "WhatsApp chat ID is empty or invalid"
+                return False
             chat_id = f"{digits}@c.us"
 
-        result = await self._api_call("sendMessage", {
-            "chatId": chat_id,
-            "message": msg.text,
-        })
-        return "idMessage" in result
+        # N23: split long replies so one oversized message does not fail the
+        # whole delivery (Telegram already did this).
+        for chunk in _split_message(msg.text, 4000):
+            data = {"chatId": chat_id, "message": chunk}
+            result = await self._api_call("sendMessage", data)
+            if not (
+                isinstance(result, dict) and "idMessage" in result
+            ):
+                if isinstance(result, dict) and result.get("retryable"):
+                    await asyncio.sleep(
+                        _retry_delay(
+                            SEND_RETRY_DELAY_SECONDS,
+                            result.get("retry_after"),
+                        )
+                    )
+                    result = await self._api_call("sendMessage", data)
+            if not isinstance(result, dict) or "idMessage" not in result:
+                return False
+        return True
 
     async def handle_webhook(self, payload: dict) -> IncomingMessage | None:
         """Parse a Green API webhook/notification."""
@@ -1154,12 +1764,20 @@ No Twilio, no business account, no monthly fees."""
         body = payload.get("body", {})
         msg_data = body.get("messageData", {})
 
-        # Only handle text messages
+        # Only handle text messages; Green API uses extendedTextMessage for
+        # links and quoted text.
         type_msg = msg_data.get("typeMessage", "")
-        if type_msg != "textMessage":
+        if type_msg == "textMessage":
+            text = (msg_data.get("textMessageData") or {}).get(
+                "textMessage", ""
+            )
+        elif type_msg == "extendedTextMessage":
+            text = (msg_data.get("extendedTextMessageData") or {}).get(
+                "text", ""
+            )
+        else:
             return None
 
-        text = msg_data.get("textMessageData", {}).get("textMessage", "")
         sender_data = body.get("senderData", {})
         chat_id = str(sender_data.get("chatId", "") or "")
         sender_id = str(sender_data.get("sender", "") or "")
@@ -1176,12 +1794,21 @@ No Twilio, no business account, no monthly fees."""
         if str(chat_id).endswith("@g.us"):
             return None
 
+        # N11: Green API includes the message timestamp in the body. Use it
+        # so the attached path's pre-attach guard can reject old messages;
+        # a missing timestamp is 0 ("no date"), never now().
+        raw_stamp = body.get("timestamp")
+        try:
+            stamp = float(raw_stamp) if raw_stamp not in (None, "") else 0.0
+        except (TypeError, ValueError):
+            stamp = 0.0
         return IncomingMessage(
             platform=Platform.WHATSAPP,
             chat_id=chat_id,
             sender_id=sender_id,
             sender_name=sender_name,
             text=text,
+            timestamp=stamp,
             raw=payload,
             message_id=body.get("idMessage"),
         )
@@ -1193,9 +1820,47 @@ No Twilio, no business account, no monthly fees."""
             return result
         return None
 
-    async def delete_notification(self, receipt_id: int) -> None:
+    async def delete_notification(self, receipt_id: int) -> bool:
         """Acknowledge a notification so it's not returned again."""
-        await self._api_call(f"deleteNotification/{receipt_id}")
+
+        result = await self._api_call(f"deleteNotification/{receipt_id}")
+        # N2: callers must not advance the watermark when the delete failed;
+        # the notification is still queued and would be replayed after a
+        # restart (the in-memory dedupe cache is empty then).
+        if not isinstance(result, dict):
+            return False
+        return "error" not in result and result.get("result", True) is not False
+
+    async def _drain_backlog(
+        self, watermark: int, identity: str, stop: asyncio.Event
+    ) -> int:
+        """Delete queued notifications on a first run, persisting receipts."""
+
+        for _ in range(20):
+            if stop.is_set():
+                break
+            stale = await self.receive_notification()
+            if not stale and self._last_api_error:
+                raise RuntimeError(self._last_api_error)
+            if not stale:
+                break
+            receipt = stale.get("receiptId")
+            if receipt is None or receipt == "":
+                break
+            try:
+                receipt_int = int(receipt)
+            except (TypeError, ValueError):
+                receipt_int = 0
+            deleted = await self.delete_notification(receipt)
+            if deleted is False:
+                # The live loop retries the receipt; do not spin the drain.
+                break
+            if receipt_int:
+                watermark = max(watermark, receipt_int)
+                save_poll_watermark(
+                    self.platform, watermark, identity=identity
+                )
+        return watermark
 
     async def start_polling(
         self,
@@ -1207,12 +1872,11 @@ No Twilio, no business account, no monthly fees."""
         _stop = shutdown_event or asyncio.Event()
 
         # Plan D1: only one process may poll this instance at a time.
-        # R4: identify as the daemon so refusal messages name the real holder.
-        from unboundcode.messaging_attach import acquire_polling_lock
-
-        lock = acquire_polling_lock(self.platform, owner="daemon")
+        # N34: wait while an attached terminal holds the lock, then resume.
+        lock = await _wait_for_polling_lock(self.platform, _stop, self)
         if lock is None:
             return
+        self._last_error = ""
         self._polling = True
         logger.info("WhatsApp (Green API) polling started")
 
@@ -1222,29 +1886,70 @@ No Twilio, no business account, no monthly fees."""
         # is accepted (at-most-once, matching Telegram) rather than after the
         # reply finishes. Receipt ids are monotonic per instance, so the
         # persisted watermark is the last receipt id seen.
-        watermark = load_poll_watermark(self.platform)
+        identity = self.poll_identity()
+        watermark = load_poll_watermark(self.platform, identity=identity)
         if not watermark:
+            # First run: drain old notifications before live processing. Retry
+            # an API/network failure so the backlog is not dispatched as new;
+            # a delete failure stops the drain and is retried by the live loop
+            # (N13 keeps that retry path).
+            drain_errors = 0
             try:
-                for _ in range(20):
-                    stale = await self.receive_notification()
-                    if not stale:
+                while not _stop.is_set():
+                    try:
+                        watermark = await self._drain_backlog(
+                            watermark, identity, _stop
+                        )
+                        if watermark:
+                            save_poll_watermark(
+                                self.platform, watermark, identity=identity
+                            )
+                        self._last_error = ""
                         break
-                    receipt = stale.get("receiptId")
-                    if receipt:
-                        watermark = max(watermark, int(receipt))
-                        await self.delete_notification(receipt)
-                if watermark:
-                    save_poll_watermark(self.platform, watermark)
-            except Exception:  # noqa: BLE001 - a failed drain must not block polling
-                logger.warning("whatsapp backlog drain failed; polling live")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:  # noqa: BLE001
+                        drain_errors += 1
+                        safe = self._safe_error(error)
+                        logger.warning(
+                            "whatsapp backlog drain failed: %s", safe
+                        )
+                        recovered = load_poll_watermark(
+                            self.platform, identity=identity
+                        )
+                        watermark = max(watermark, recovered)
+                        self._last_error = f"whatsapp backlog drain: {safe}"
+                        backoff = min(
+                            POLL_BACKOFF_BASE_SECONDS ** drain_errors, 30
+                        )
+                        await asyncio.sleep(backoff)
+            except asyncio.CancelledError:
+                lock.release()
+                raise
 
         _pending_tasks: set[asyncio.Task] = set()
         consecutive_errors = 0
         while not _stop.is_set() and self._polling:
             try:
                 notification = await self.receive_notification()
+                if not notification and self._last_api_error:
+                    # N15: Green API errors used to look like an empty poll.
+                    raise RuntimeError(self._last_api_error)
+                self._last_error = ""
                 if notification:
                     receipt_id = notification.get("receiptId")
+                    try:
+                        receipt_int = int(receipt_id) if receipt_id is not None else 0
+                    except (TypeError, ValueError):
+                        receipt_int = 0
+                    # N2: a notification at or below the persisted watermark
+                    # was already accepted. Delete it again if the previous
+                    # delete failed, but never replay it after a restart.
+                    if receipt_int and receipt_int <= watermark:
+                        deleted = await self.delete_notification(receipt_id)
+                        if deleted is False:
+                            await asyncio.sleep(interval)
+                        continue
                     msg = await self.handle_webhook(notification)
                     key = (
                         f"whatsapp:{msg.message_id}"
@@ -1256,6 +1961,27 @@ No Twilio, no business account, no monthly fees."""
                         self._last_error = "whatsapp dedupe cache is full"
                         await asyncio.sleep(1.0)
                         continue
+                    # Delete before dispatch (finding 11): a failed delete
+                    # leaves the notification queued for a retry instead of
+                    # dispatching it twice after a restart. A crash after the
+                    # delete is at-most-once, matching Telegram's offset.
+                    if receipt_id:
+                        deleted = await self.delete_notification(receipt_id)
+                        if deleted is False:
+                            # N13: the dedupe entry was added before the
+                            # delete. Without discarding it, the retry of this
+                            # same notification is treated as a duplicate and
+                            # the message is never dispatched. A real duplicate
+                            # keeps its entry so the retry cannot send twice.
+                            if outcome == "new":
+                                self.dedupe.discard(key)
+                            await asyncio.sleep(interval)
+                            continue
+                        if receipt_int:
+                            watermark = max(watermark, receipt_int)
+                            save_poll_watermark(
+                                self.platform, watermark, identity=identity
+                            )
                     if outcome == "new" and msg:
                         logger.info(
                             "[WhatsApp] message from %s",
@@ -1268,24 +1994,21 @@ No Twilio, no business account, no monthly fees."""
                         )
                         _pending_tasks.add(task)
                         task.add_done_callback(_pending_tasks.discard)
-                    # Delete as soon as the message is accepted or duplicate;
-                    # a full cache leaves it for a later poll.
-                    if receipt_id:
-                        await self.delete_notification(receipt_id)
-                        watermark = max(watermark, int(receipt_id))
-                        save_poll_watermark(self.platform, watermark)
                     consecutive_errors = 0
                     self._last_error = ""
                 else:
                     await asyncio.sleep(interval)
                     consecutive_errors = 0
+                    self._last_error = ""
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 consecutive_errors += 1
                 safe = self._safe_error(e)
                 self._last_error = f"whatsapp polling: {safe}"
-                backoff = min(2 ** consecutive_errors, 30)
+                backoff = min(
+                    POLL_BACKOFF_BASE_SECONDS ** consecutive_errors, 30
+                )
                 logger.error(
                     f"WhatsApp polling error (retry in {backoff}s): {safe}"
                 )
@@ -1310,6 +2033,7 @@ No Twilio, no business account, no monthly fees."""
                     await asyncio.gather(*_pending_tasks, return_exceptions=True)
         finally:
             lock.release()
+            self._polling = False
         logger.info("WhatsApp polling stopped")
 
     @staticmethod
@@ -1339,10 +2063,16 @@ class WebhookAdapter(MessagingAdapter):
     platform = Platform.WEBHOOK
 
     def __init__(self, webhook_url: str | None = None, secret: str | None = None):
-        self.webhook_url = webhook_url or os.environ.get(
-            "UNBOUNDCODE_WEBHOOK_URL", "")
-        self.secret = secret or os.environ.get("UNBOUNDCODE_WEBHOOK_SECRET", "")
+        self.webhook_url = str(
+            webhook_url or os.environ.get("UNBOUNDCODE_WEBHOOK_URL", "")
+            or ""
+        ).strip()
+        self.secret = str(
+            secret or os.environ.get("UNBOUNDCODE_WEBHOOK_SECRET", "") or ""
+        ).strip()
         self._http: httpx.AsyncClient | None = None
+        self._last_error = ""
+
 
     async def _client(self) -> httpx.AsyncClient:
         if self._http is None or self._http.is_closed:
@@ -1350,7 +2080,7 @@ class WebhookAdapter(MessagingAdapter):
         return self._http
 
     def is_configured(self) -> bool:
-        return bool(self.webhook_url)
+        return is_valid_webhook_url(self.webhook_url)
 
     def get_setup_instructions(self) -> str:
         return """Webhook Setup:
@@ -1364,34 +2094,86 @@ Outgoing format (POST to your URL):
 Incoming format (POST to /api/messaging/webhook):
     {"text": "...", "sender": "user", "chat_id": "channel"}"""
 
+    def _safe_error(self, error: Any) -> str:
+        """Webhook URLs often embed a secret token (Slack, Discord)."""
+
+        text = str(error)
+        for value in (self.webhook_url, self.secret):
+            if value:
+                text = text.replace(value, "<redacted>")
+        return text
+
     async def send(self, msg: OutgoingMessage) -> bool:
         """Send a message to the webhook URL."""
-        if not self.webhook_url:
+        if not is_valid_webhook_url(self.webhook_url):
+            self._last_error = (
+                "Webhook URL must be configured as an http:// or https:// URL"
+            )
             return False
 
         client = await self._client()
-        data = {
-            "text": msg.text,
-            "source": "unboundcode",
-            "chat_id": msg.chat_id,
-            "timestamp": datetime.now().isoformat(),
-        }
+        # N61: split long replies like every other adapter; each chunk gets its
+        # own signature because its text and timestamp differ. Discord expects
+        # "content" (max 2000 characters); Slack and custom hooks use "text".
+        is_discord = _is_discord_webhook_url(self.webhook_url)
+        for chunk in _split_message(msg.text, 2000):
+            if is_discord:
+                data = {"content": chunk}
+            else:
+                data = {
+                    "text": chunk,
+                    "source": "unboundcode",
+                    "chat_id": msg.chat_id,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
 
-        headers = {}
-        if self.secret:
-            sig = hmac.new(
-                self.secret.encode(),
-                json.dumps(data).encode(),
-                hashlib.sha256,
-            ).hexdigest()
-            headers["X-Webhook-Signature"] = sig
+            headers = {}
+            if self.secret:
+                sig = hmac.new(
+                    self.secret.encode(),
+                    json.dumps(data).encode(),
+                    hashlib.sha256,
+                ).hexdigest()
+                headers["X-Webhook-Signature"] = sig
 
-        try:
-            resp = await client.post(self.webhook_url, json=data, headers=headers)
-            return resp.status_code < 400
-        except Exception as e:
-            logger.error(f"Webhook send failed: {e}")
-            return False
+            resp = None
+            for attempt in range(2):
+                try:
+                    resp = await client.post(
+                        self.webhook_url, json=data, headers=headers
+                    )
+                except Exception as e:
+                    if attempt == 0 and _retryable_network_error(e):
+                        await asyncio.sleep(SEND_RETRY_DELAY_SECONDS)
+                        continue
+                    # N56: never log the webhook URL or its embedded token.
+                    logger.error(
+                        "Webhook send failed: %s", self._safe_error(e)
+                    )
+                    self._last_error = (
+                        f"Webhook send failed: {type(e).__name__}"
+                    )
+                    return False
+                if attempt == 0 and _retryable_status(resp.status_code):
+                    await asyncio.sleep(
+                        _retry_delay(
+                            SEND_RETRY_DELAY_SECONDS,
+                            _header_retry_after(resp),
+                        )
+                    )
+                    continue
+                break
+            if resp is None:
+                self._last_error = "Webhook send failed"
+                return False
+            if not 200 <= resp.status_code < 300:
+                logger.error(
+                    "Webhook send failed: HTTP %s", resp.status_code
+                )
+                self._last_error = f"Webhook returned HTTP {resp.status_code}"
+                return False
+            self._last_error = ""
+        return True
 
     async def handle_webhook(self, payload: dict) -> IncomingMessage | None:
         """Parse an incoming generic webhook."""
@@ -1399,12 +2181,22 @@ Incoming format (POST to /api/messaging/webhook):
         if not text:
             return None
 
+        raw_chat = payload.get("chat_id")
+        chat_id = str(raw_chat) if raw_chat not in (None, "") else "default"
+        raw_sender = payload.get("sender")
+        sender_id = (
+            str(raw_sender) if raw_sender not in (None, "") else "unknown"
+        )
+        raw_name = payload.get("sender_name")
+        sender_name = str(
+            raw_name if raw_name not in (None, "") else sender_id
+        )
+
         return IncomingMessage(
             platform=Platform.WEBHOOK,
-            chat_id=payload.get("chat_id", "default"),
-            sender_id=payload.get("sender", "unknown"),
-            sender_name=payload.get(
-                "sender_name", payload.get("sender", "unknown")),
+            chat_id=chat_id,
+            sender_id=sender_id,
+            sender_name=sender_name,
             text=text,
             raw=payload,
         )
@@ -1443,6 +2235,10 @@ class Messenger:
         # The transport actually selected by setup. A configured bot token does
         # not imply webhooks; polling remains the local default.
         self._transports: dict[Platform, str] = {}
+        # N4: adapters/transports changed by this process. A registry-only
+        # save must not overwrite config another process changed meanwhile.
+        self._adapters_dirty: set[Platform] = set()
+        self._transports_dirty: set[Platform] = set()
         self._message_handler: MessageHandler | None = None
         # Per-chat numbered /model choice: the usable (provider, model)
         # pairs shown by the last /model reply.
@@ -1483,7 +2279,46 @@ class Messenger:
         # only by the daemon's Telegram block and by `messaging listen`, so
         # WhatsApp-only daemons and web-process webhooks silently had no
         # handler. Install the default here; set_handler still overrides.
-        self._message_handler = create_chat_handler()
+        # N10: keep default-chat history next to messaging.json so a daemon
+        # restart does not wipe context.
+        self._message_handler = create_chat_handler(
+            history_path=self._config_path.with_name(
+                "messaging_chat_history.json"
+            )
+        )
+
+    def _read_config_data(self) -> tuple[dict[str, Any], bool]:
+        """Read messaging.json fresh; return ({}, False) if it is unreadable."""
+
+        if not self._config_path.exists():
+            return {}, True
+        try:
+            loaded = json.loads(self._config_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}, False
+        if not isinstance(loaded, dict):
+            return {}, False
+        return loaded, True
+
+    def _fresh_adapter_entry(self, platform: Platform) -> dict[str, Any]:
+        """Disk adapter entry, or the cached entry when disk is unreadable.
+
+        Configure commands use this to compare new credentials against the
+        shared config, not a stale adapter held by this process.
+        """
+
+        data, ok = self._read_config_data()
+        if ok:
+            adapters = data.get("adapters")
+            if isinstance(adapters, dict):
+                entry = adapters.get(platform.value)
+                if isinstance(entry, dict):
+                    return entry
+            return {}
+        adapter = self.adapters.get(platform)
+        if adapter is None:
+            return {}
+        return self._adapter_config_entry(platform, adapter) or {}
 
     def _load_config(self) -> None:
         """Load registered chats and adapter config from disk."""
@@ -1495,7 +2330,7 @@ class Messenger:
                     restrict_to_owner(self._config_path)
                 except Exception:  # noqa: BLE001 - load must still work
                     logger.warning("Could not restrict messaging config permissions")
-                with open(self._config_path) as f:
+                with open(self._config_path, encoding="utf-8") as f:
                     data = json.load(f)
                 for platform_str, chat_ids in data.get("registered_chats", {}).items():
                     try:
@@ -1617,132 +2452,325 @@ class Messenger:
         # still says auto_register was true.
         self._auto_register = False
 
+    def _adapter_config_entry(
+        self, platform: Platform, adapter: Any
+    ) -> dict[str, Any] | None:
+        if platform == Platform.TELEGRAM and isinstance(adapter, TelegramAdapter):
+            return {
+                "bot_token": adapter.bot_token,
+                "webhook_secret": adapter.webhook_secret,
+                "transport": self._transports.get(Platform.TELEGRAM, "polling"),
+            }
+        if platform == Platform.WHATSAPP:
+            if isinstance(adapter, WhatsAppGreenAPIAdapter):
+                return {
+                    "backend": "green_api",
+                    "instance_id": adapter.instance_id,
+                    "api_token": adapter.api_token,
+                    "owner_phone": adapter.owner_phone,
+                    "transport": self._transports.get(Platform.WHATSAPP, "polling"),
+                }
+            if isinstance(adapter, WhatsAppAdapter):
+                return {
+                    "backend": "twilio",
+                    "account_sid": adapter.account_sid,
+                    "auth_token": adapter.auth_token,
+                    "from_number": adapter.from_number,
+                    "transport": self._transports.get(Platform.WHATSAPP, "webhook"),
+                }
+        if platform == Platform.WEBHOOK and isinstance(adapter, WebhookAdapter):
+            return {
+                "webhook_url": adapter.webhook_url,
+                "secret": adapter.secret,
+                "transport": "webhook",
+            }
+        return None
+
     def _save_config(self) -> None:
         """Persist messaging configuration."""
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
 
+        # N4: preserve adapters this process did not change. A daemon that
+        # pairs a chat must not write its stale copy of an adapter the web
+        # process configured in the meantime.
+        existing, existing_ok = self._read_config_data()
+        if self._config_path.exists() and not existing_ok:
+            # Never replace a corrupt or transiently unreadable config with
+            # an empty copy: that would silently erase tokens and pairings.
+            raise RuntimeError(
+                "messaging config is unreadable; refusing to overwrite it"
+            )
+        existing_adapters = existing.get("adapters")
+        if not isinstance(existing_adapters, dict):
+            existing_adapters = {}
+
         adapters_data: dict[str, Any] = {}
         for platform, adapter in self.adapters.items():
-            if platform == Platform.TELEGRAM and isinstance(adapter, TelegramAdapter):
-                adapters_data["telegram"] = {
-                    "bot_token": adapter.bot_token,
-                    "webhook_secret": adapter.webhook_secret,
-                    "transport": self._transports.get(Platform.TELEGRAM, "polling"),
-                }
-            elif platform == Platform.WHATSAPP:
-                if isinstance(adapter, WhatsAppGreenAPIAdapter):
-                    adapters_data["whatsapp"] = {
-                        "backend": "green_api",
-                        "instance_id": adapter.instance_id,
-                        "api_token": adapter.api_token,
-                        "owner_phone": adapter.owner_phone,
-                        "transport": self._transports.get(Platform.WHATSAPP, "polling"),
-                    }
-                elif isinstance(adapter, WhatsAppAdapter):
-                    adapters_data["whatsapp"] = {
-                        "backend": "twilio",
-                        "account_sid": adapter.account_sid,
-                        "auth_token": adapter.auth_token,
-                        "from_number": adapter.from_number,
-                        "transport": self._transports.get(Platform.WHATSAPP, "webhook"),
-                    }
-            elif platform == Platform.WEBHOOK and isinstance(adapter, WebhookAdapter):
-                adapters_data["webhook"] = {
-                    "webhook_url": adapter.webhook_url,
-                    "secret": adapter.secret,
-                    "transport": "webhook",
-                }
+            existing_entry = existing_adapters.get(platform.value)
+            if platform not in self._adapters_dirty:
+                if isinstance(existing_entry, dict):
+                    preserved = dict(existing_entry)
+                    # N4: set_transport changes only the transport field; keep
+                    # the other process's credentials and update the transport
+                    # only when this process actually changed it.
+                    if (
+                        platform in self._transports_dirty
+                        and platform in self._transports
+                    ):
+                        preserved["transport"] = self._transports[platform]
+                    adapters_data[platform.value] = preserved
+                    continue
+                if existing_ok:
+                    # N28: another process removed this integration. Keep the
+                    # cached adapter in memory, but do not resurrect it on disk
+                    # when this process next saves a registry change.
+                    continue
+            entry = self._adapter_config_entry(platform, adapter)
+            if entry is not None:
+                adapters_data[platform.value] = entry
+        for platform_str, entry in existing_adapters.items():
+            try:
+                platform = Platform(platform_str)
+            except ValueError:
+                continue
+            if platform in self._adapters_dirty or platform in self.adapters:
+                continue
+            if isinstance(entry, dict):
+                preserved = dict(entry)
+                if platform in self._transports_dirty and platform in self._transports:
+                    preserved["transport"] = self._transports[platform]
+                adapters_data[platform_str] = preserved
 
-        data = {
-            "registered_chats": {
-                p.value: list(ids) for p, ids in self._registered_chats.items()
-            },
-            "owner_chats": {
-                p.value: cid for p, cid in self._owner_chat_ids.items()
-            },
-            "allowed_senders": {
-                key: sorted(values) for key, values in self._allowed_senders.items()
-            },
-            "pairers": dict(self._chat_pairers),
-            "settings": {
+        # Preserve unknown keys (and unknown settings keys) another version or
+        # process may have written; only the known fields are replaced.
+        data: dict[str, Any] = dict(existing) if existing_ok else {}
+        existing_settings = existing.get("settings")
+        settings_data = (
+            dict(existing_settings)
+            if isinstance(existing_settings, dict)
+            else {}
+        )
+        settings_data.update(
+            {
                 "auto_register": self._auto_register,
                 "heartbeat_interval": self._heartbeat_interval,
-            },
-            "adapters": adapters_data,
-        }
+            }
+        )
+        data.update(
+            {
+                "registered_chats": {
+                    p.value: list(ids)
+                    for p, ids in self._registered_chats.items()
+                },
+                "owner_chats": {
+                    p.value: cid for p, cid in self._owner_chat_ids.items()
+                },
+                "allowed_senders": {
+                    key: sorted(values)
+                    for key, values in self._allowed_senders.items()
+                },
+                "pairers": dict(self._chat_pairers),
+                "settings": settings_data,
+                "adapters": adapters_data,
+            }
+        )
 
         # This file holds a bot token, a Twilio auth token, and the webhook
-        # secret. Write it atomically and make it owner-only.
+        # secret. Write it atomically and make it owner-only. N4: per-pid temp
+        # name so two processes cannot clobber one shared temp file.
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
         restrict_dir_to_owner(self._config_path.parent)
-        temporary = self._config_path.with_name(f"{self._config_path.name}.tmp")
+        temporary = self._config_path.with_name(
+            f"{self._config_path.name}.{os.getpid()}.tmp"
+        )
         temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")
         restrict_to_owner(temporary)
-        os.replace(temporary, self._config_path)
+        replace_file(temporary, self._config_path)
+        # The saved adapters now match disk; later registry-only saves should
+        # preserve whatever another process writes after this point.
+        self._adapters_dirty.clear()
+        self._transports_dirty.clear()
+
+    def _update_config(self, mutate: Callable[[], Any]) -> Any:
+        """Reload authorization, mutate, and save under one OS lock (N4)."""
+
+        lock_path = self._config_path.with_name(self._config_path.name + ".lock")
+        with _file_lock(lock_path):
+            self._reload_authorization()
+            if self._config_path.exists() and not self._read_config_data()[1]:
+                raise RuntimeError(
+                    "messaging config is unreadable; refusing to overwrite it"
+                )
+            result = mutate()
+            self._save_config()
+            return result
 
     def configure_telegram(
         self, bot_token: str, webhook_secret: str | None = None
     ) -> None:
         """Set up the Telegram adapter, generating a webhook secret if absent."""
-        adapter = self.adapters.get(Platform.TELEGRAM)
-        existing = getattr(adapter, "webhook_secret", "") if adapter else ""
+        bot_token = str(bot_token or "").strip()
+        old = self.adapters.get(Platform.TELEGRAM)
+        existing = getattr(old, "webhook_secret", "") if old else ""
         secret = webhook_secret if webhook_secret is not None else existing
-        secret = secret or secrets.token_urlsafe(32)
-        self.adapters[Platform.TELEGRAM] = TelegramAdapter(
-            bot_token=bot_token,
-            webhook_secret=secret,
-        )
-        # Setup chooses the active transport; until then polling is the safe
-        # default and never conflicts with a stale webhook.
-        self._transports[Platform.TELEGRAM] = "polling"
-        self._save_config()
+        secret = str(secret or "").strip() or secrets.token_urlsafe(32)
+        previous: dict[str, Any] = {}
+
+        def mutate() -> None:
+            nonlocal previous
+            previous = self._fresh_adapter_entry(Platform.TELEGRAM)
+            self.adapters[Platform.TELEGRAM] = TelegramAdapter(
+                bot_token=bot_token,
+                webhook_secret=secret,
+            )
+            # Setup chooses the active transport; until then polling is the safe
+            # default and never conflicts with a stale webhook.
+            self._transports[Platform.TELEGRAM] = "polling"
+            self._adapters_dirty.add(Platform.TELEGRAM)
+            self._transports_dirty.add(Platform.TELEGRAM)
+
+        self._update_config(mutate)
+        # N3: a new bot token has a new update_id sequence. Compare with the
+        # fresh disk value so a stale process re-saving the same token does not
+        # reset the active poller's watermark.
+        old_token = str(previous.get("bot_token") or "")
+        if old_token != bot_token:
+            reset_poll_watermark(Platform.TELEGRAM)
 
     def configure_whatsapp(
         self, account_sid: str, auth_token: str, from_number: str
     ) -> None:
         """Set up the WhatsApp adapter (Twilio backend)."""
-        self.adapters[Platform.WHATSAPP] = WhatsAppAdapter(
-            account_sid=account_sid,
-            auth_token=auth_token,
-            from_number=from_number,
+        account_sid = str(account_sid or "").strip()
+        auth_token = str(auth_token or "").strip()
+        from_number = str(from_number or "").strip()
+        previous: dict[str, Any] = {}
+
+        def mutate() -> None:
+            nonlocal previous
+            previous = self._fresh_adapter_entry(Platform.WHATSAPP)
+            self.adapters[Platform.WHATSAPP] = WhatsAppAdapter(
+                account_sid=account_sid,
+                auth_token=auth_token,
+                from_number=from_number,
+            )
+            self._transports[Platform.WHATSAPP] = "webhook"
+            self._adapters_dirty.add(Platform.WHATSAPP)
+            self._transports_dirty.add(Platform.WHATSAPP)
+
+        self._update_config(mutate)
+        old_was_green = (
+            previous.get("backend") == "green_api"
+            or bool(previous.get("instance_id"))
         )
-        self._transports[Platform.WHATSAPP] = "webhook"
-        self._save_config()
+        if old_was_green:
+            reset_poll_watermark(Platform.WHATSAPP)
 
     def configure_whatsapp_green(
         self, instance_id: str, api_token: str, owner_phone: str = "",
     ) -> None:
         """Set up WhatsApp via Green API (free, QR scan). Dead easy."""
-        adapter = WhatsAppGreenAPIAdapter(
-            instance_id=instance_id,
-            api_token=api_token,
-            owner_phone=owner_phone,
-        )
-        self.adapters[Platform.WHATSAPP] = adapter
-        self._transports[Platform.WHATSAPP] = "polling"
-        # Auto-register the owner's chat if provided
-        if owner_phone:
-            digits = "".join(c for c in owner_phone if c.isdigit())
-            chat_id = f"{digits}@c.us"
-            self._registered_chats[Platform.WHATSAPP].add(chat_id)
-            self._owner_chat_ids[Platform.WHATSAPP] = chat_id
-        self._save_config()
+        instance_id = str(instance_id or "").strip()
+        api_token = str(api_token or "").strip()
+        owner_phone = str(owner_phone or "").strip()
+        previous: dict[str, Any] = {}
+
+        def mutate() -> None:
+            nonlocal previous
+            previous = self._fresh_adapter_entry(Platform.WHATSAPP)
+            adapter = WhatsAppGreenAPIAdapter(
+                instance_id=instance_id,
+                api_token=api_token,
+                owner_phone=owner_phone,
+            )
+            self.adapters[Platform.WHATSAPP] = adapter
+            self._transports[Platform.WHATSAPP] = "polling"
+            self._adapters_dirty.add(Platform.WHATSAPP)
+            self._transports_dirty.add(Platform.WHATSAPP)
+            # Auto-register the owner's chat if provided. The config lock
+            # already reloaded other processes' pairings.
+            if owner_phone:
+                digits = "".join(c for c in owner_phone if c.isdigit())
+                chat_id = f"{digits}@c.us"
+                self._registered_chats[Platform.WHATSAPP].add(chat_id)
+                self._owner_chat_ids[Platform.WHATSAPP] = chat_id
+
+        self._update_config(mutate)
+        # N3: a new Green API instance has a new receipt_id sequence.
+        old_instance = str(previous.get("instance_id") or "")
+        if old_instance != instance_id:
+            reset_poll_watermark(Platform.WHATSAPP)
 
     def configure_webhook(self, webhook_url: str, secret: str = "") -> None:
         """Set up the generic webhook adapter."""
-        self.adapters[Platform.WEBHOOK] = WebhookAdapter(
-            webhook_url=webhook_url, secret=secret,
-        )
-        self._transports[Platform.WEBHOOK] = "webhook"
-        self._save_config()
+        webhook_url = str(webhook_url or "").strip()
+        secret = str(secret or "").strip()
+        if not is_valid_webhook_url(webhook_url):
+            raise ValueError(
+                "Webhook URL must be an absolute http:// or https:// URL"
+            )
+
+        def mutate() -> None:
+            self.adapters[Platform.WEBHOOK] = WebhookAdapter(
+                webhook_url=webhook_url, secret=secret,
+            )
+            self._transports[Platform.WEBHOOK] = "webhook"
+            self._adapters_dirty.add(Platform.WEBHOOK)
+            self._transports_dirty.add(Platform.WEBHOOK)
+
+        self._update_config(mutate)
 
     def set_transport(self, platform: Platform, transport: str) -> None:
         """Persist the transport selected by setup."""
 
         if transport not in {"polling", "webhook"}:
             raise ValueError(f"Unsupported transport: {transport}")
-        self._transports[platform] = transport
-        self._save_config()
+
+        def mutate() -> None:
+            self._transports[platform] = transport
+            self._transports_dirty.add(platform)
+
+        self._update_config(mutate)
+
+    def remove_platform(self, platform: Platform) -> Any | None:
+        """Remove one integration and its registry entries atomically (N4)."""
+
+        def mutate() -> Any | None:
+            adapter = self.adapters.pop(platform, None)
+            had_disk = False
+            if adapter is None:
+                try:
+                    data = json.loads(
+                        self._config_path.read_text(encoding="utf-8")
+                    )
+                    adapters = data.get("adapters") if isinstance(data, dict) else None
+                    had_disk = isinstance(adapters, dict) and platform.value in adapters
+                except (OSError, ValueError):
+                    had_disk = False
+            self._registered_chats[platform] = set()
+            self._owner_chat_ids.pop(platform, None)
+            prefix = f"{platform.value}:"
+            self._allowed_senders = {
+                key: value
+                for key, value in self._allowed_senders.items()
+                if not key.startswith(prefix)
+            }
+            self._chat_pairers = {
+                key: value
+                for key, value in self._chat_pairers.items()
+                if not key.startswith(prefix)
+            }
+            self._model_pending = {
+                key: value
+                for key, value in self._model_pending.items()
+                if not key.startswith(prefix)
+            }
+            self._transports.pop(platform, None)
+            self._adapters_dirty.add(platform)
+            self._transports_dirty.add(platform)
+            return adapter if adapter is not None else (True if had_disk else None)
+
+        return self._update_config(mutate)
 
     def get_transport(self, platform: Platform) -> str:
         """Return the persisted transport, or a conservative default."""
@@ -1786,29 +2814,32 @@ class Messenger:
 
     def register_chat(self, platform: Platform, chat_id: str) -> None:
         """Register a chat to receive notifications."""
-        # Audit finding 9: reload first so a save from this process cannot
-        # clobber chats another process paired in the meantime.
-        self._reload_authorization()
-        self._registered_chats[platform].add(chat_id)
-        # First chat registered on a platform becomes the owner
-        if platform not in self._owner_chat_ids:
-            self._owner_chat_ids[platform] = chat_id
-        self._save_config()
+
+        def mutate() -> None:
+            self._registered_chats[platform].add(chat_id)
+            # First chat registered on a platform becomes the owner
+            if platform not in self._owner_chat_ids:
+                self._owner_chat_ids[platform] = chat_id
+
+        # Audit finding 9 + N4: reload and save under one lock so a save from
+        # this process cannot clobber chats another process paired.
+        self._update_config(mutate)
 
     def unregister_chat(self, platform: Platform, chat_id: str) -> None:
         """Stop sending notifications to a chat."""
-        # Audit finding 9: reload first, same reason as register_chat.
-        self._reload_authorization()
-        key = f"{platform.value}:{chat_id}"
-        self._allowed_senders.pop(key, None)
-        self._chat_pairers.pop(key, None)
-        self._registered_chats[platform].discard(chat_id)
-        if self._owner_chat_ids.get(platform) == chat_id:
-            self._owner_chat_ids.pop(platform, None)
-            replacement = sorted(self._registered_chats[platform])[:1]
-            if replacement:
-                self._owner_chat_ids[platform] = replacement[0]
-        self._save_config()
+
+        def mutate() -> None:
+            key = f"{platform.value}:{chat_id}"
+            self._allowed_senders.pop(key, None)
+            self._chat_pairers.pop(key, None)
+            self._registered_chats[platform].discard(chat_id)
+            if self._owner_chat_ids.get(platform) == chat_id:
+                self._owner_chat_ids.pop(platform, None)
+                replacement = sorted(self._registered_chats[platform])[:1]
+                if replacement:
+                    self._owner_chat_ids[platform] = replacement[0]
+
+        self._update_config(mutate)
 
     def is_registered(self, platform: Platform, chat_id: str) -> bool:
         self._reload_authorization()
@@ -1835,20 +2866,21 @@ class Messenger:
         return set(self._allowed_senders.get(f"{platform.value}:{chat_id}", set()))
 
     def add_allowed_sender(self, platform: Platform, chat_id: str, user_id: str) -> None:
-        self._reload_authorization()
-        key = f"{platform.value}:{chat_id}"
-        self._allowed_senders.setdefault(key, set()).add(str(user_id))
-        self._save_config()
+        def mutate() -> None:
+            key = f"{platform.value}:{chat_id}"
+            self._allowed_senders.setdefault(key, set()).add(str(user_id))
+
+        self._update_config(mutate)
 
     def remove_allowed_sender(self, platform: Platform, chat_id: str, user_id: str) -> bool:
-        self._reload_authorization()
-        key = f"{platform.value}:{chat_id}"
-        allowed = self._allowed_senders.get(key, set())
-        changed = str(user_id) in allowed
-        allowed.discard(str(user_id))
-        if changed:
-            self._save_config()
-        return changed
+        def mutate() -> bool:
+            key = f"{platform.value}:{chat_id}"
+            allowed = self._allowed_senders.get(key, set())
+            changed = str(user_id) in allowed
+            allowed.discard(str(user_id))
+            return changed
+
+        return bool(self._update_config(mutate))
 
     def pair(
         self,
@@ -1874,7 +2906,15 @@ class Messenger:
                 return False
             if not is_group and str(sender_id) != str(chat_id):
                 return False
-        elif sender_id and not is_group and str(sender_id) != str(chat_id):
+        elif (
+            platform != Platform.WEBHOOK
+            and sender_id
+            and not is_group
+            and str(sender_id) != str(chat_id)
+        ):
+            # Generic webhooks are authenticated by their signature, not by a
+            # sender id. Their documented payload has sender != chat_id, so
+            # requiring equality here blocked pairing completely (N24).
             return False
         if self.pairing_full(platform, chat_id):
             return False
@@ -1882,11 +2922,12 @@ class Messenger:
             return False
         self.register_chat(platform, chat_id)
         if is_group and sender_id:
-            self._reload_authorization()
-            key = f"{platform.value}:{chat_id}"
-            self._allowed_senders.setdefault(key, set()).add(str(sender_id))
-            self._chat_pairers[key] = str(sender_id)
-            self._save_config()
+            def mutate() -> None:
+                key = f"{platform.value}:{chat_id}"
+                self._allowed_senders.setdefault(key, set()).add(str(sender_id))
+                self._chat_pairers[key] = str(sender_id)
+
+            self._update_config(mutate)
         try:
             from unboundcode.auth.audit import AuditEvent, AuditEventType, AuditLog
 
@@ -1915,6 +2956,7 @@ class Messenger:
                 "api_token",
                 "secret",
                 "webhook_secret",
+                "webhook_url",
             ):
                 secret = str(getattr(adapter, attribute, "") or "")
                 if secret:
@@ -1934,6 +2976,10 @@ class Messenger:
         last_error = self._last_error
         for adapter in self.adapters.values():
             adapter_error = str(getattr(adapter, "_last_error", "") or "")
+            if not adapter_error:
+                adapter_error = str(
+                    getattr(adapter, "_last_api_error", "") or ""
+                )
             if adapter_error:
                 last_error = adapter_error
         status: dict[str, Any] = {
@@ -2357,6 +3403,25 @@ class Messenger:
             "Attached sessions keep their own effort."
         )
 
+    def _clear_shared_approval(self, code: str) -> None:
+        path = _approvals_path()
+        key = str(code).strip().lower()
+        try:
+            with _file_lock(path.with_name(path.name + ".lock")):
+                data = _load_approval_entries(path, time.time())
+                if key in data:
+                    data.pop(key, None)
+                    _save_approval_entries(path, data)
+        except (OSError, TimeoutError):
+            pass
+
+    def cancel_daemon_approval(self, code: str) -> None:
+        """Forget one pending approval locally and in the shared store."""
+
+        key = str(code).strip().lower()
+        self._daemon_approvals.pop(key, None)
+        self._clear_shared_approval(key)
+
     def register_daemon_approval(
         self,
         platform: str,
@@ -2364,21 +3429,46 @@ class Messenger:
         *,
         timeout: float = 600.0,
     ) -> tuple[str, threading.Event, dict[str, Any]]:
-        """C2: register one pending approval and return its code."""
+        """C2: register one pending approval and return its code.
+
+        N29: the approval reply may arrive in the web process (Telegram
+        webhooks, Twilio WhatsApp) while the daemon waits for it. The pending
+        entry is also stored in a shared owner-only file so the web process
+        can record the decision and the daemon can wake and read it.
+        """
 
         now = time.time()
         for key in list(self._daemon_approvals):
             if float(self._daemon_approvals[key].get("expires", 0)) <= now:
                 self._daemon_approvals.pop(key, None)
-        # Keep approval codes unique among still-pending prompts on this chat.
+        # Keep approval codes unique among pending prompts in all processes.
         code = secrets.token_hex(2)
         while code in self._daemon_approvals:
             code = secrets.token_hex(2)
+        expires = now + max(1.0, float(timeout))
+        path = _approvals_path()
+        try:
+            with _file_lock(path.with_name(path.name + ".lock")):
+                data = _load_approval_entries(path, now)
+                attempts = 0
+                while (code in data or code in self._daemon_approvals) and attempts < 1000:
+                    code = secrets.token_hex(2)
+                    attempts += 1
+                if code not in data:
+                    data[code] = {
+                        "platform": str(platform),
+                        "chat_id": str(chat_id),
+                        "approved": None,
+                        "expires": expires,
+                    }
+                    _save_approval_entries(path, data)
+        except (OSError, TimeoutError):
+            pass
         state: dict[str, Any] = {
             "platform": str(platform),
             "chat_id": str(chat_id),
             "approved": False,
-            "expires": now + max(1.0, float(timeout)),
+            "expires": expires,
         }
         event = threading.Event()
         state["event"] = event
@@ -2392,23 +3482,91 @@ class Messenger:
         approved: bool,
         code: str,
     ) -> bool | None:
-        state = self._daemon_approvals.get(str(code).lower())
-        if state is None:
+        key = str(code).strip().lower()
+        state = self._daemon_approvals.get(key)
+        if state is not None:
+            if time.time() > float(state.get("expires", 0)):
+                self.cancel_daemon_approval(key)
+                return None
+            if (
+                str(state.get("platform")) != str(platform)
+                or str(state.get("chat_id")) != str(chat_id)
+            ):
+                return None
+            state["approved"] = bool(approved)
+            self._daemon_approvals.pop(key, None)
+            self._clear_shared_approval(key)
+            event = state.get("event")
+            if isinstance(event, threading.Event):
+                event.set()
+            return bool(approved)
+        # N29: approval was registered by the daemon process; record the
+        # decision in the shared store for the waiting daemon to claim.
+        path = _approvals_path()
+        try:
+            with _file_lock(path.with_name(path.name + ".lock")):
+                data = _load_approval_entries(path, time.time())
+                entry = data.get(key)
+                if not isinstance(entry, dict):
+                    return None
+                if (
+                    str(entry.get("platform")) != str(platform)
+                    or str(entry.get("chat_id")) != str(chat_id)
+                ):
+                    return None
+                if entry.get("approved") is not None:
+                    return None
+                entry["approved"] = bool(approved)
+                data[key] = entry
+                _save_approval_entries(path, data)
+                return bool(approved)
+        except (OSError, TimeoutError):
             return None
-        if time.time() > float(state.get("expires", 0)):
-            self._daemon_approvals.pop(str(code).lower(), None)
-            return None
-        if (
-            str(state.get("platform")) != str(platform)
-            or str(state.get("chat_id")) != str(chat_id)
-        ):
-            return None
-        state["approved"] = bool(approved)
-        self._daemon_approvals.pop(str(code).lower(), None)
-        event = state.get("event")
-        if isinstance(event, threading.Event):
-            event.set()
-        return bool(approved)
+
+    def wait_daemon_approval(
+        self,
+        code: str,
+        event: threading.Event,
+        state: dict[str, Any],
+        timeout: float,
+    ) -> bool | None:
+        """Wait for an approval: True yes, False no, None timeout."""
+
+        key = str(code).strip().lower()
+        deadline = time.time() + max(0.0, float(timeout))
+        path = _approvals_path()
+        while True:
+            if event.is_set():
+                self.cancel_daemon_approval(key)
+                return bool(state.get("approved"))
+            decision: bool | None = None
+            try:
+                with _file_lock(path.with_name(path.name + ".lock")):
+                    data = _load_approval_entries(path, time.time())
+                    entry = data.get(key)
+                    if (
+                        isinstance(entry, dict)
+                        and entry.get("approved") is not None
+                        and str(entry.get("platform")) == str(state.get("platform"))
+                        and str(entry.get("chat_id")) == str(state.get("chat_id"))
+                    ):
+                        decision = bool(entry.get("approved"))
+                        data.pop(key, None)
+                        _save_approval_entries(path, data)
+            except (OSError, TimeoutError):
+                decision = None
+            if decision is not None:
+                state["approved"] = decision
+                event.set()
+                self._daemon_approvals.pop(key, None)
+                return decision
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                self.cancel_daemon_approval(key)
+                return None
+            if event.wait(min(0.25, remaining)):
+                self.cancel_daemon_approval(key)
+                return bool(state.get("approved"))
 
     async def handle_incoming(self, msg: IncomingMessage) -> str | None:
         """Process an incoming message from any platform.
@@ -2467,7 +3625,7 @@ class Messenger:
                 "/effort — Set reasoning effort for the chat model\n\n"
                 "⚙️ *Control*\n"
                 "/clear — Reset chat history\n"
-                "/stop — Disable notifications"
+                "/stop — Unpair this chat"
             )
 
         if text == "/pair" or text.startswith("/pair "):
@@ -2622,15 +3780,23 @@ class Messenger:
                         [{"text": "📋 Jobs", "callback_data": "/jobs"},
                          {"text": "🏓 Ping", "callback_data": "/ping"}],
                     ]
-                    await tg.send_with_buttons(
+                    sent = await tg.send_with_buttons(
                         chat_id=msg.chat_id, text=welcome, buttons=buttons,
                     )
-                    return None  # Already sent
+                    if sent:
+                        return None  # Already sent
             return welcome
 
         if text == "/stop":
             self.unregister_chat(msg.platform, msg.chat_id)
-            return "👋 Notifications disabled. Send /start to re-enable."
+            # N37: /start is refused for an unpaired chat (pairing is the only
+            # way in), so do not tell the user to send it.
+            return (
+                "👋 This chat is no longer paired and will not receive "
+                "notifications.\n\n"
+                "To pair it again, run `unboundcode messaging pair` on the "
+                "machine hosting the agent, then send `/pair <code>` here."
+            )
 
         if text == "/ping":
             uptime_str = ""
@@ -2712,14 +3878,21 @@ class Messenger:
 
         if text == "/clear":
             if self._message_handler and hasattr(self._message_handler, "clear_history"):
-                self._message_handler.clear_history(msg.chat_id)
+                # N10: history is keyed by platform + chat so two platforms
+                # with the same numeric chat id cannot share a transcript.
+                self._message_handler.clear_history(
+                    f"{msg.platform.value}:{msg.chat_id}"
+                )
             return "🧹 Chat history cleared. Fresh start!"
 
         if text == "/status":
             from unboundcode.autonomous.daemon import AgentDaemon
             status = AgentDaemon.read_status()
             if not status:
-                return "⚪ Agent daemon is *not running*.\n\nStart it with `unboundcode agent start`"
+                return (
+                    "⚪ Agent daemon is *not running*.\n\n"
+                    "Start it with `unboundcode agent start`"
+                )
 
             uptime_sec = time.time() - status.get("started_at", time.time())
             hours = int(uptime_sec // 3600)
@@ -2763,7 +3936,7 @@ class Messenger:
                 lines.append(f"{icon} `{t.task_id}` {t.description[:60]}")
             return "\n".join(lines)
 
-        if text.startswith("/task "):
+        if text == "/task" or text.startswith("/task "):
             if not allow_task:
                 return (
                     "⛔ Submitting tasks from a chat is disabled.\n\n"
@@ -2781,6 +3954,26 @@ class Messenger:
                         "⚠️ Agent daemon is not running.\n"
                         "Start it with `unboundcode agent start` first."
                     )
+
+                # N55: /task starts a full agent run, so it shares the same
+                # per-chat and total model-work rate limits as free-form chat.
+                key = f"{msg.platform.value}:{msg.chat_id}"
+                chat_wait = self._chat_rate.peek(key)
+                total_wait = self._total_rate.peek("all")
+                if chat_wait is not None:
+                    return (
+                        "Slow down. This chat can send "
+                        f"{self._chat_rate.limit} messages per minute. "
+                        f"Try again in about {int(chat_wait)} seconds."
+                    )
+                if total_wait is not None:
+                    return (
+                        "The bot is busy. All chats together can send "
+                        f"{self._total_rate.limit} messages per minute. "
+                        f"Try again in about {int(total_wait)} seconds."
+                    )
+                self._chat_rate.record(key)
+                self._total_rate.record("all")
 
                 from unboundcode.autonomous.daemon import TaskQueue
                 queue = TaskQueue()
@@ -2857,26 +4050,56 @@ class Messenger:
 
 # ── Helpers ─────────────────────────────────────────────
 
+def _utf16_length(text: str) -> int:
+    """Length in UTF-16 code units, which is how Telegram counts characters."""
+
+    return len(text.encode("utf-16-le")) // 2
+
+
 def _split_message(text: str, max_len: int = 4000) -> list[str]:
-    """Split a long message into chunks, trying to break at newlines."""
-    if len(text) <= max_len:
+    """Split a long message into chunks, trying to break at newlines.
+
+    N59: the limit is measured in UTF-16 code units, so emoji pairs cannot
+    make a Telegram chunk exceed its 4096 limit. Only the single break
+    character is removed; indentation on the next line is kept so code blocks
+    stay readable.
+    """
+
+    max_len = max(2, int(max_len))
+    if _utf16_length(text) <= max_len:
         return [text]
 
-    chunks = []
+    chunks: list[str] = []
     while text:
-        if len(text) <= max_len:
+        if _utf16_length(text) <= max_len:
             chunks.append(text)
             break
 
-        # Try to find a good break point
-        break_at = text.rfind("\n", 0, max_len)
-        if break_at < max_len // 2:
-            break_at = text.rfind(" ", 0, max_len)
-        if break_at < max_len // 2:
-            break_at = max_len
+        units = 0
+        end = 0
+        for char in text:
+            width = 2 if ord(char) > 0xFFFF else 1
+            if units + width > max_len:
+                break
+            units += width
+            end += 1
+        if end <= 0:
+            end = 1
+
+        candidate = text[:end]
+        break_at = candidate.rfind("\n")
+        if break_at <= 0 or break_at < end // 2:
+            break_at = candidate.rfind(" ")
+        if break_at <= 0 or break_at < end // 2:
+            break_at = end
 
         chunks.append(text[:break_at])
-        text = text[break_at:].lstrip()
+        remainder = text[break_at:]
+        if remainder.startswith("\r\n"):
+            remainder = remainder[2:]
+        elif remainder[:1] in ("\n", " "):
+            remainder = remainder[1:]
+        text = remainder
 
     return chunks
 
@@ -2899,12 +4122,80 @@ class TelegramChatHandler:
         "suggest they use /task <description> to submit it to the agent daemon."
     )
 
-    def __init__(self, max_history: int = 20):
+    def __init__(
+        self,
+        max_history: int = 20,
+        history_path: str | Path | None = None,
+    ):
         self._histories: dict[str, list[dict[str, str]]] = {}
         self._chat_locks: dict[str, asyncio.Lock] = {}
         self._max_history = max_history
         self._provider = None
         self._provider_choice: tuple[str, str, str] | None = None
+        # N10: optional persistence. Direct handler users/tests keep the old
+        # in-memory behavior; Messenger passes a path next to messaging.json.
+        self._history_path = (
+            Path(history_path).expanduser() if history_path is not None else None
+        )
+        self._dirty_history: set[str] = set()
+        self._cleared_history: set[str] = set()
+        if self._history_path is not None:
+            self._load_histories()
+
+    def _load_histories(self) -> None:
+        if self._history_path is None:
+            return
+        try:
+            data = json.loads(self._history_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        for key, messages in data.items():
+            if not isinstance(key, str) or not isinstance(messages, list):
+                continue
+            clean: list[dict[str, str]] = []
+            for item in messages:
+                if not isinstance(item, dict):
+                    continue
+                role = item.get("role")
+                content = item.get("content")
+                if role in ("user", "assistant") and isinstance(content, str):
+                    clean.append({"role": role, "content": content})
+            if clean:
+                self._histories[key] = clean[-self._max_history * 2 :]
+
+    def _save_histories(self) -> None:
+        if self._history_path is None:
+            return
+        if not self._dirty_history and not self._cleared_history:
+            return
+        path = self._history_path
+        try:
+            with _file_lock(path.with_name(path.name + ".lock")):
+                existing: dict[str, Any] = {}
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        existing = loaded
+                except (OSError, ValueError):
+                    pass
+                for key in self._cleared_history:
+                    existing.pop(key, None)
+                for key in self._dirty_history:
+                    existing[key] = self._histories.get(key, [])
+                path.parent.mkdir(parents=True, exist_ok=True)
+                restrict_dir_to_owner(path.parent)
+                temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+                temporary.write_text(json.dumps(existing), encoding="utf-8")
+                restrict_to_owner(temporary)
+                replace_file(temporary, path)
+            self._dirty_history.clear()
+            self._cleared_history.clear()
+        except (OSError, TimeoutError):
+            # History persistence is best effort; a failed write must not
+            # break the chat turn.
+            pass
 
     def _get_provider(self):
         """Lazy-load the provider for the saved chat model and effort.
@@ -2955,6 +4246,11 @@ class TelegramChatHandler:
             if history:
                 history.pop(0)
 
+    @staticmethod
+    def _key(msg: IncomingMessage) -> str:
+        # N10: platform + chat, not chat alone; two platforms can reuse an id.
+        return f"{msg.platform.value}:{msg.chat_id}"
+
     async def __call__(self, msg: IncomingMessage) -> str | None:
         """Handle a free-form message by chatting with the LLM.
 
@@ -2964,13 +4260,14 @@ class TelegramChatHandler:
         per-chat lock serializes one chat's turns; different chats still run
         in parallel.
         """
-        lock = self._chat_locks.setdefault(msg.chat_id, asyncio.Lock())
+        key = self._key(msg)
+        lock = self._chat_locks.setdefault(key, asyncio.Lock())
         async with lock:
-            return await self._call_locked(msg)
+            return await self._call_locked(msg, key)
 
-    async def _call_locked(self, msg: IncomingMessage) -> str | None:
+    async def _call_locked(self, msg: IncomingMessage, key: str) -> str | None:
         provider = self._get_provider()
-        history = self._get_history(msg.chat_id)
+        history = self._get_history(key)
 
         # Add user message
         history.append({"role": "user", "content": msg.text})
@@ -2995,6 +4292,8 @@ class TelegramChatHandler:
             # Save assistant reply to history
             history.append({"role": "assistant", "content": reply})
             self._trim_history(history)
+            self._dirty_history.add(key)
+            self._save_histories()
 
             return reply
         except Exception as e:
@@ -3010,11 +4309,16 @@ class TelegramChatHandler:
     def clear_history(self, chat_id: str) -> None:
         """Clear conversation history for a chat."""
         self._histories.pop(chat_id, None)
+        self._dirty_history.discard(chat_id)
+        self._cleared_history.add(chat_id)
+        self._save_histories()
 
 
-def create_chat_handler() -> TelegramChatHandler:
+def create_chat_handler(
+    history_path: str | Path | None = None,
+) -> TelegramChatHandler:
     """Create and return a chat handler instance."""
-    return TelegramChatHandler()
+    return TelegramChatHandler(history_path=history_path)
 
 
 # ── Singleton ───────────────────────────────────────────

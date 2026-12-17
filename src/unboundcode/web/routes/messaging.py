@@ -64,7 +64,7 @@ class TestMessage(BaseModel):
 def _public_base_url() -> str:
     from unboundcode.config import get_settings
 
-    return get_settings().service.public_base_url
+    return str(get_settings().service.public_base_url or "").strip().rstrip("/")
 
 
 async def _process_async(
@@ -220,12 +220,6 @@ async def telegram_webhook(request: Request, background: BackgroundTasks):
     if isinstance(callback, dict):
         # set_webhook() advertises callback_query, so webhook mode must handle
         # button presses the same way the poller does.
-        callback_chat = callback.get("message") or {}
-        callback_chat_id = str(
-            (callback_chat.get("chat") or {}).get("id")
-            or (callback.get("from") or {}).get("id")
-            or ""
-        )
         handler = getattr(adapter, "_handle_callback", None)
         if handler is not None:
             background.add_task(handler, callback, messenger)
@@ -419,7 +413,7 @@ async def setup_telegram(
 
     # Validate before persisting the token; a rejected token should not
     # replace a working configuration.
-    probe = TelegramAdapter(req.bot_token)
+    probe = TelegramAdapter(req.bot_token.strip())
     try:
         bot_info = await probe.get_me()
     finally:
@@ -431,7 +425,7 @@ async def setup_telegram(
         }
 
     messenger = get_messenger()
-    messenger.configure_telegram(req.bot_token)
+    messenger.configure_telegram(req.bot_token.strip())
     adapter = messenger.adapters.get(Platform.TELEGRAM)
     if not isinstance(adapter, TelegramAdapter):
         raise HTTPException(status_code=500, detail="Could not configure Telegram")
@@ -485,7 +479,7 @@ async def setup_whatsapp(
     """Twilio has no polling API, so a public base URL is required."""
     require_system_config(session, request)
 
-    from unboundcode.messaging import Platform, get_messenger
+    from unboundcode.messaging import Platform, WhatsAppAdapter, get_messenger
 
     public_url = _public_base_url()
     if not public_url:
@@ -500,16 +494,31 @@ async def setup_whatsapp(
             },
         )
 
-    messenger = get_messenger()
-    messenger.configure_whatsapp(
+    probe = WhatsAppAdapter(
         account_sid=req.account_sid,
         auth_token=req.auth_token,
         from_number=req.from_number,
     )
+    try:
+        account = await probe.get_account()
+    finally:
+        await probe.close()
+    if not account:
+        return {
+            "ok": False,
+            "error": "Invalid Twilio credentials — could not reach Twilio API",
+        }
+
+    messenger = get_messenger()
+    messenger.configure_whatsapp(
+        account_sid=probe.account_sid,
+        auth_token=probe.auth_token,
+        from_number=probe.from_number,
+    )
     messenger.set_transport(Platform.WHATSAPP, "webhook")
     return {
         "ok": True,
-        "from_number": req.from_number,
+        "from_number": probe.from_number,
         "transport": "webhook",
         "webhook_url": f"{public_url}/api/messaging/whatsapp/webhook",
     }
@@ -524,16 +533,28 @@ async def setup_webhook(
     """Configure the generic webhook; a signing secret is required."""
     require_system_config(session, request)
 
-    from unboundcode.messaging import Platform, get_messenger
+    from unboundcode.messaging import Platform, get_messenger, is_valid_webhook_url
 
-    secret = req.secret or secrets.token_urlsafe(32)
+    webhook_url = req.webhook_url.strip()
+    if not is_valid_webhook_url(webhook_url):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": (
+                    "Webhook URL must be an absolute http:// or https:// URL"
+                ),
+                "code": "INVALID_REQUEST",
+            },
+        )
+    generated_secret = not (req.secret or "").strip()
+    secret = (req.secret or "").strip() or secrets.token_urlsafe(32)
     messenger = get_messenger()
-    messenger.configure_webhook(webhook_url=req.webhook_url, secret=secret)
+    messenger.configure_webhook(webhook_url=webhook_url, secret=secret)
     messenger.set_transport(Platform.WEBHOOK, "webhook")
     return {
         "ok": True,
-        "webhook_url": req.webhook_url,
-        "secret": secret if not req.secret else None,
+        "webhook_url": webhook_url,
+        "secret": secret if generated_secret else None,
         "note": (
             "Send X-UnboundCode-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "
             "t + '.' + raw_body)> to /api/messaging/webhook/incoming"
@@ -554,7 +575,7 @@ async def messaging_status():
 async def test_message(req: TestMessage):
     """Send a test message to verify the integration works."""
 
-    from unboundcode.messaging import OutgoingMessage, Platform, get_messenger
+    from unboundcode.messaging import Platform, get_messenger
 
     messenger = get_messenger()
 
@@ -573,13 +594,9 @@ async def test_message(req: TestMessage):
             detail=f"{req.platform} is not configured. Set it up first.",
         )
 
-    success = await adapter.send(
-        OutgoingMessage(
-            platform=platform,
-            chat_id=req.chat_id,
-            text=req.text,
-        )
-    )
+    # N58: use the Messenger choke point so the test message is secret-redacted
+    # and has the same send policy as every other outbound message.
+    success = await messenger.send(req.text, platform, req.chat_id)
     return {"ok": success, "platform": req.platform, "chat_id": req.chat_id}
 
 
@@ -602,14 +619,10 @@ async def remove_integration(
             status_code=400, detail=f"Invalid platform: {platform_name}"
         ) from error
 
-    if platform in messenger.adapters:
-        adapter = messenger.adapters.pop(platform)
+    adapter = messenger.remove_platform(platform)
+    if adapter is not None:
         if hasattr(adapter, "close"):
             await adapter.close()
-        messenger._registered_chats[platform] = set()
-        messenger._owner_chat_ids.pop(platform, None)
-        messenger._transports.pop(platform, None)
-        messenger._save_config()
         return {"ok": True, "removed": platform_name}
 
     return {"ok": False, "error": f"{platform_name} was not configured"}

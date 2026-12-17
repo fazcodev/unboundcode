@@ -317,13 +317,19 @@ def run_model_picker(
         )
         return
 
+    from unboundcode.agent.terminal_frame import suspended_frame
+
     try:
-        while not state.done:
-            with Live(
-                render_picker(state), console=console, auto_refresh=False, transient=True
-            ) as live:
-                state = reduce_key(state, read_key())
-                live.update(render_picker(state), refresh=True)
+        with suspended_frame():
+            while not state.done:
+                with Live(
+                    render_picker(state),
+                    console=console,
+                    auto_refresh=False,
+                    transient=True,
+                ) as live:
+                    state = reduce_key(state, read_key())
+                    live.update(render_picker(state), refresh=True)
     except KeyboardInterrupt:
         pass
 

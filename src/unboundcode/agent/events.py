@@ -561,6 +561,34 @@ class AgentEvents:
             session_id=self.conversation_id,
         )
 
+    # ── Isolated workspace monitoring ───────────────────────────────────────
+
+    async def _check_workspace_main_changes(self, *, force: bool = False) -> str | None:
+        """Add a context-only notice when main moved while isolated.
+
+        The notice is a synthetic user message with ``seq=None`` (like the
+        stuck signal): it is never persisted, and compaction does not treat
+        it as a real user request or pinned-rule source.
+        """
+        executor = getattr(self, "tool_executor", None)
+        checker = getattr(executor, "workspace_main_update", None)
+        if not callable(checker):
+            return None
+        try:
+            notice = await checker(force=force)
+        except Exception:  # noqa: BLE001 - monitoring never breaks a turn
+            return None
+        if not notice:
+            return None
+        self.messages.append(Message(role="user", content=notice))
+        console = getattr(self, "console", None)
+        if console is not None:
+            console.print(
+                "[dim]Main checkout changed since this workspace branched; "
+                "update added to context.[/dim]"
+            )
+        return notice
+
     # ── Streaming completions ────────────────────────────────────────────────
 
     async def _request_completion(self, tool_definitions: list[Any], console: Any) -> Any:

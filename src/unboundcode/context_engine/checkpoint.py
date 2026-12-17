@@ -414,6 +414,12 @@ def validate_pinned_rules(
     return combined, rejected + overflow
 
 
+def _is_system_notice(message: Any) -> bool:
+    """Synthetic in-memory user notices such as stuck/workspace updates."""
+
+    return (message_content(message) or "").lstrip().startswith("[SYSTEM]")
+
+
 def extractive_summary(messages: Iterable[Any]) -> str:
     """A checkpoint narrative built without a model."""
 
@@ -423,6 +429,7 @@ def extractive_summary(messages: Iterable[Any]) -> str:
         if message_role(message) == "user"
         and message_content(message)
         and not is_checkpoint_content(message_content(message))
+        and not _is_system_notice(message)
     ][-8:]
     lines = [
         "## GOAL",
@@ -456,7 +463,7 @@ def rules_regex_floor(
         if message_role(message) != "user":
             continue
         content = message_content(message) or ""
-        if is_checkpoint_content(content):
+        if is_checkpoint_content(content) or _is_system_notice(message):
             continue
         for line in content.splitlines():
             text = " ".join(line.split())

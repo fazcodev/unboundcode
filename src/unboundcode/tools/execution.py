@@ -12,6 +12,7 @@ import contextlib
 import contextvars
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -178,6 +179,13 @@ class ToolExecutor:
         self.workspace_mode: str = getattr(
             getattr(self.settings, "workspace", None), "default_mode", "shared"
         )
+        # Canonical project root for checkpoint metadata when no Workspace
+        # object is active (subagents and swarm workers working in a hidden
+        # workspace root). Empty falls back to canonical_project_root(working).
+        self.project_root: str = ""
+        # Automatic main-branch monitoring state (isolated workspaces).
+        self._workspace_main_seen: str = ""
+        self._workspace_main_checked_at: float | None = None
         # Last unresolved error text, for turn-boundary carryover ranking.
         # One-shot: consumed (and cleared) by consume_last_error() at the
         # next build() call, so the ranking bias cannot outlive the failure
@@ -270,6 +278,23 @@ class ToolExecutor:
         """Public accessor for the recorder, used by writes outside a model loop."""
         return self._checkpoint()
 
+    def _project_root_path(self) -> Path:
+        """Canonical project root for memory and checkpoint identity.
+
+        A hidden workspace repo canonicalizes to itself, so when an isolated
+        Workspace is active use its recorded main project root. Child
+        executors (subagents/swarm workers) have no Workspace object; their
+        loop sets ``project_root`` from its runtime's canonical main root.
+        """
+        workspace = self.workspace
+        if workspace is not None and workspace.project_root:
+            return Path(workspace.project_root)
+        if self.project_root:
+            return Path(self.project_root)
+        from unboundcode.worktrees.paths import canonical_project_root
+
+        return canonical_project_root(self.working)
+
     def _checkpoint(self) -> Any | None:
         if not self.settings.checkpoint.enabled or self.settings.checkpoint.mode == "off":
             return None
@@ -277,10 +302,7 @@ class ToolExecutor:
             return self._checkpoint_recorder
         from unboundcode.recovery.checkpoints import CheckpointStore
         from unboundcode.recovery.recorder import CheckpointRecorder
-        from unboundcode.worktrees.paths import (
-            canonical_checkout_root,
-            canonical_project_root,
-        )
+        from unboundcode.worktrees.paths import canonical_checkout_root
 
         root = self.settings.checkpoint.dir or (
             Path(self.settings.config_dir) / "checkpoints"
@@ -294,7 +316,7 @@ class ToolExecutor:
             lock_dir=Path(self.settings.config_dir) / "locks",
         )
         worktree = canonical_checkout_root(self.working)
-        project = canonical_project_root(self.working)
+        project = self._project_root_path()
         self._checkpoint_store = store
         self._checkpoint_recorder = CheckpointRecorder(
             store,
@@ -330,6 +352,8 @@ class ToolExecutor:
         self.read_hashes.clear()
         self._checkpoint_recorder = None
         self._checkpoint_store = None
+        self._workspace_main_seen = ""
+        self._workspace_main_checked_at = None
 
     # ── Isolated workspace lifecycle (plan §6) ──────────────────────────────
 
@@ -355,19 +379,24 @@ class ToolExecutor:
         manager = self._workspace_manager()
         main_path = Path(self.roots[0]) if self.roots else self.working
         workspace = manager.load(session_id)
+        provisioned = False
         if workspace is None:
             workspace = await asyncio.to_thread(
                 manager.provision, main_path, session_id
             )
+            provisioned = True
         elif workspace.state == "merged":
             raise RuntimeError(
                 "This session's workspace was already merged; start a new "
                 "session or run /worktree abort to provision a fresh one."
             )
-        if self.workspace_mode == "shared":
-            # Transfer this session's shared-tree changes, if any.
+        if self.workspace_mode == "shared" and provisioned:
+            # Transfer this session's shared-tree changes into the fresh
+            # workspace. A loaded workspace already holds the session's own
+            # work: copying main's dirty tree over it on resume/reattach
+            # would import other sessions' edits as session-side changes and
+            # could overwrite edits the session had not merged yet.
             await asyncio.to_thread(self._transfer_shared_changes, manager, workspace)
-        self._merge_approved = False
         self._workspace = workspace
         self.switch_workspace(workspace.repo, mode="isolated")
         return workspace
@@ -395,11 +424,16 @@ class ToolExecutor:
         dirty = dirty_paths_for_transfer(main, workspace.is_git_main)
         changed = False
         transferred: list[str] = []
+        submodules = set(workspace.submodule_paths) | set(
+            workspace.unprovisioned_submodules
+        )
         for rel in dirty:
-            if workspace_excluded(rel, manager.patterns):
+            if workspace_excluded(rel, manager.patterns) or rel in submodules:
                 continue
-            transferred.append(rel)
             source = main / rel
+            if source.is_dir() and not source.is_symlink():
+                continue  # submodule/dir paths are never copied file-by-file
+            transferred.append(rel)
             target = repo / rel
             if target.is_dir() and not target.is_symlink():
                 _shutil.rmtree(target, ignore_errors=True)
@@ -450,13 +484,11 @@ class ToolExecutor:
         merge folds main in and advances base so the next prompt starts
         synchronized — the session remains isolated. On conflict the
         workspace stays in ``conflict`` state for per-file decisions.
-        Returns the MergeResult (or None when not isolated / clean-merge
-        disabled by config). Never raises into the turn.
+        Returns the MergeResult (or None when not isolated). Never raises
+        into the turn.
         """
         workspace = self.workspace
         if workspace is None or self.workspace_mode != "isolated":
-            return None
-        if not bool(getattr(self.settings.workspace, "auto_merge_clean", True)):
             return None
         manager = self._workspace_manager()
         try:
@@ -464,10 +496,15 @@ class ToolExecutor:
                 manager.commit_turn, workspace, "unboundcode(session): turn"
             )
             return await asyncio.to_thread(
-                manager.merge_back, workspace, apply_clean=True, keep_isolated=True
+                manager.merge_back, workspace, keep_isolated=True
             )
-        except Exception:  # noqa: BLE001 - auto-merge must never fail the turn
-            return None
+        except Exception as error:  # noqa: BLE001 - auto-merge must never fail the turn
+            from unboundcode.workspaces.manager import MergeResult
+
+            return MergeResult(
+                outcome="refused",
+                message=f"Auto-merge failed: {error}",
+            )
 
     def decide_workspace_resolution(self, path: str, decision: str) -> None:
         workspace = self.workspace
@@ -493,9 +530,7 @@ class ToolExecutor:
         if workspace is None:
             raise RuntimeError("No isolated workspace is active in this session.")
         manager = self._workspace_manager()
-        discarded = await asyncio.to_thread(manager.discard_all_changes, workspace)
-        self._merge_approved = False
-        return discarded
+        return await asyncio.to_thread(manager.discard_all_changes, workspace)
 
     async def commit_workspace_turn(self, label: str = "turn") -> bool:
         """Auto-commit isolated workspace changes at turn end (plan §6.3).
@@ -519,29 +554,17 @@ class ToolExecutor:
         manager = self._workspace_manager()
         return await asyncio.to_thread(manager.sync, workspace)
 
-    async def merge_back_workspace(self, *, approve_clean: bool = False) -> Any:
+    async def merge_back_workspace(self) -> Any:
         """Attempt merge-back into main; switch back to shared on success.
 
-        With ``workspace.auto_merge_clean=false`` the first call reports a
-        clean merge as ``ready`` without applying; a second call (the
-        user's approval) applies it. ``approve_clean=True`` applies
-        immediately.
+        Clean merges apply automatically. Conflicts return the conflict
+        result and keep the session isolated for per-file decisions.
         """
         workspace = self.workspace
         if workspace is None:
             raise RuntimeError("No isolated workspace is active in this session.")
         manager = self._workspace_manager()
-        auto_clean = bool(getattr(self.settings.workspace, "auto_merge_clean", True))
-        apply_clean = auto_clean or approve_clean or getattr(
-            self, "_merge_approved", False
-        )
-        result = await asyncio.to_thread(
-            manager.merge_back, workspace, apply_clean=apply_clean
-        )
-        if result.outcome == "ready":
-            self._merge_approved = True
-            return result
-        self._merge_approved = False
+        result = await asyncio.to_thread(manager.merge_back, workspace)
         if result.outcome in ("merged", "no_changes"):
             main_path = workspace.main_path
             keep = bool(getattr(self.settings.workspace, "keep_after_merge", False))
@@ -562,7 +585,6 @@ class ToolExecutor:
             main_path = workspace.main_path
             keep = bool(getattr(self.settings.workspace, "keep_after_merge", False))
             self._workspace = None
-            self._merge_approved = False
             self.switch_workspace(main_path, mode="shared")
             if not keep:
                 await asyncio.to_thread(manager.discard, workspace)
@@ -580,7 +602,6 @@ class ToolExecutor:
             return
         main_path = workspace.main_path
         self._workspace = None
-        self._merge_approved = False
         self.switch_workspace(main_path, mode="shared")
 
     async def abort_workspace(self) -> None:
@@ -598,8 +619,85 @@ class ToolExecutor:
         """What changed in main since branching (read-only investigation)."""
         workspace = self.workspace
         if workspace is None:
-            return {"moved": False, "files": [], "shortstat": ""}
+            return {"moved": False, "files": [], "shortstat": "", "main_tree": ""}
         return self._workspace_manager().main_changes(workspace)
+
+    async def workspace_main_update(self, *, force: bool = False) -> str | None:
+        """Return a context notice when main changed since the last check.
+
+        Runs off the event loop and never raises. Throttled by
+        ``workspace.main_check_interval_seconds`` unless ``force`` is set.
+        Each distinct main tree is reported once; ``None`` means no new
+        information (shared mode, throttled, unchanged, or check failed).
+        """
+        workspace = self.workspace
+        if workspace is None or self.workspace_mode != "isolated":
+            return None
+        interval = float(
+            getattr(
+                getattr(self.settings, "workspace", None),
+                "main_check_interval_seconds",
+                10.0,
+            )
+            or 0.0
+        )
+        now = time.monotonic()
+        if (
+            not force
+            and self._workspace_main_checked_at is not None
+            and now - self._workspace_main_checked_at < interval
+        ):
+            return None
+        self._workspace_main_checked_at = now
+        manager = self._workspace_manager()
+        try:
+            changes = await asyncio.to_thread(manager.main_changes, workspace)
+        except Exception:  # noqa: BLE001 - monitoring never breaks a turn
+            return None
+        files = changes.get("files") or []
+        tree = str(changes.get("main_tree") or "")
+        # Include base_sha in the signature: after auto-merge advances base,
+        # the same main tree relative to a new base is a distinct state and
+        # must be reported again if main later changes to it.
+        signature = f"{workspace.base_sha}:{tree}" if tree else "|".join(
+            [workspace.base_sha, *(
+                f"{item.get('status', '')}:{item.get('path', '')}" for item in files
+            )]
+        )
+        if not changes.get("moved"):
+            # Main agrees with base (for example after auto-merge advanced
+            # base). Remember its tree so the next new change is reported.
+            self._workspace_main_seen = signature
+            return None
+        if signature and signature == self._workspace_main_seen:
+            return None
+        self._workspace_main_seen = signature
+        lines = [
+            "[SYSTEM] Main checkout update (automatic workspace check): "
+            "main changed since this isolated workspace's base.",
+            "Changed in main:",
+        ]
+        limit = 50
+        for item in files[:limit]:
+            status = str(item.get("status") or "?")
+            path = str(item.get("path") or "")
+            if path:
+                lines.append(f"- {status} {path}")
+        if len(files) > limit:
+            lines.append(f"- ... and {len(files) - limit} more file(s)")
+        shortstat = str(changes.get("shortstat") or "").strip()
+        if shortstat:
+            lines.append(f"Summary: {shortstat}")
+        lines.extend(
+            [
+                "You cannot read the main checkout directly from this isolated "
+                "workspace. These changes are not in your working tree yet.",
+                "Account for them in your work. A clean per-turn auto-merge "
+                "applies your work and folds main into your base at turn end; "
+                "overlapping changes become conflicts the user resolves per file.",
+            ]
+        )
+        return "\n".join(lines)
 
     def workspace_conflict_diff(self, path: str) -> str:
         """Unified diffs for one conflicted path (on-demand paging)."""
@@ -637,10 +735,7 @@ class ToolExecutor:
         workspace = manager.load(session_id)
         if workspace is None:
             raise RuntimeError(f"No workspace recorded for session {session_id!r}.")
-        auto_clean = bool(getattr(self.settings.workspace, "auto_merge_clean", True))
-        result = await asyncio.to_thread(
-            manager.merge_back, workspace, apply_clean=auto_clean
-        )
+        result = await asyncio.to_thread(manager.merge_back, workspace)
         if result.outcome in ("merged", "no_changes"):
             if not bool(getattr(self.settings.workspace, "keep_after_merge", False)):
                 await asyncio.to_thread(manager.discard, workspace)
@@ -1302,6 +1397,10 @@ class ToolExecutor:
             # Native tools need the session root explicitly; otherwise a web or
             # embedded session would act on the process launch directory.
             args = {**args, "cwd": str(self.working)}
+        if tool.name == "checkpoint_create":
+            # Manual checkpoints record the canonical project root, not the
+            # hidden workspace repo path (same rule as automatic ones).
+            args = {**args, "project_root": str(self._project_root_path())}
         if tool.name.startswith("checkpoint_"):
             # The list tool filters to this session unless all_sessions is set.
             args = {**args, "session_key": self._turn_session_key}

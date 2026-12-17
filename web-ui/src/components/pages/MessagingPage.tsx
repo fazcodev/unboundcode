@@ -43,10 +43,42 @@ import { Notice } from "@/components/Notice";
 interface PlatformStatus {
   configured: boolean;
   registered_chats: number;
+  transport?: string;
 }
 
 interface MessagingStatus {
   platforms: Record<string, PlatformStatus>;
+  last_error?: string | null;
+  public_base_url?: boolean;
+}
+
+interface ActionResult {
+  ok: boolean;
+  error?: string;
+  message?: string;
+}
+
+interface JsonBody {
+  ok?: boolean;
+  error?: string;
+  detail?: unknown;
+  transport?: string;
+  webhook_set?: boolean;
+  webhook_url?: string | null;
+  secret?: string | null;
+}
+
+function apiError(body: unknown, fallback: string): string {
+  if (body && typeof body === "object") {
+    const record = body as Record<string, unknown>;
+    const detail = record.detail ?? record.error;
+    if (typeof detail === "string" && detail.trim()) return detail;
+    if (detail && typeof detail === "object") {
+      const nested = (detail as Record<string, unknown>).error;
+      if (typeof nested === "string" && nested.trim()) return nested;
+    }
+  }
+  return fallback;
 }
 
 // ── Platform Card ──────────────────────────────────────
@@ -62,6 +94,7 @@ interface PlatformConfig {
     label: string;
     placeholder: string;
     secret?: boolean;
+    optional?: boolean;
   }[];
   docs_url: string;
   setup_steps: string[];
@@ -88,7 +121,8 @@ const PLATFORMS: PlatformConfig[] = [
       "Message @BotFather on Telegram",
       "Send /newbot and follow the prompts",
       "Copy the bot token and paste it below",
-      "Message your bot and send /start",
+      "Run `unboundcode messaging pair` and send /pair <code> to your bot",
+      "Restart the daemon or dashboard if it is running",
     ],
   },
   {
@@ -117,10 +151,13 @@ const PLATFORMS: PlatformConfig[] = [
     ],
     docs_url: "https://www.twilio.com/whatsapp",
     setup_steps: [
+      "Set service.public_base_url to an HTTPS tunnel URL",
       "Sign up at twilio.com",
       "Enable WhatsApp Sandbox in Console",
       "Copy Account SID and Auth Token",
       "Set webhook URL to /api/messaging/whatsapp/webhook",
+      "Run `unboundcode messaging pair` and send /pair <code> from WhatsApp",
+      "Restart a running web server to apply changes",
     ],
   },
   {
@@ -139,12 +176,14 @@ const PLATFORMS: PlatformConfig[] = [
         key: "secret",
         label: "Secret (optional)",
         placeholder: "webhook_secret",
+        optional: true,
       },
     ],
     docs_url: "",
     setup_steps: [
       "Get a webhook URL from your service (Slack, Discord, etc.)",
       "Paste it below",
+      "Leave Secret blank to generate one and show it once",
       "UnboundCode will POST task notifications to this URL",
     ],
   },
@@ -162,24 +201,54 @@ function PlatformCard({
   onSetup: (
     platformId: string,
     fields: Record<string, string>,
-  ) => Promise<void>;
-  onRemove: (platformId: string) => Promise<void>;
+  ) => Promise<ActionResult>;
+  onRemove: (platformId: string) => Promise<ActionResult>;
   onTest: (platformId: string) => void;
 }) {
   const isConfigured = status?.configured ?? false;
+  const transport = status?.transport ?? "";
+  const unreachable = isConfigured && transport === "unconfigured";
   const [expanded, setExpanded] = useState(false);
   const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
   const [showSecrets, setShowSecrets] = useState<Record<string, boolean>>({});
   const [saving, setSaving] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [notice, setNotice] = useState<{
+    kind: "success" | "error";
+    text: string;
+  } | null>(null);
 
   const handleSetup = async () => {
     setSaving(true);
+    setNotice(null);
     try {
-      await onSetup(config.id, fieldValues);
+      const result = await onSetup(config.id, fieldValues);
+      if (!result.ok) {
+        setNotice({ kind: "error", text: result.error || "Setup failed." });
+        return;
+      }
       setExpanded(false);
       setFieldValues({});
+      if (result.message) {
+        setNotice({ kind: "success", text: result.message });
+      }
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleRemove = async () => {
+    setRemoving(true);
+    setNotice(null);
+    try {
+      const result = await onRemove(config.id);
+      if (!result.ok) {
+        setNotice({ kind: "error", text: result.error || "Remove failed." });
+      } else if (result.message) {
+        setNotice({ kind: "success", text: result.message });
+      }
+    } finally {
+      setRemoving(false);
     }
   };
 
@@ -204,9 +273,16 @@ function PlatformCard({
               </div>
             </div>
             <div className="flex items-center gap-2">
-              {isConfigured ? (
+              {isConfigured && !unreachable ? (
                 <Badge className="bg-emerald-600/15 text-emerald-700 dark:text-emerald-400 border-emerald-500/30">
                   <CheckCircle2 className="h-3 w-3 mr-1" /> Connected
+                </Badge>
+              ) : unreachable ? (
+                <Badge
+                  variant="outline"
+                  className="border-amber-500/40 text-amber-600 dark:text-amber-400"
+                >
+                  Needs setup
                 </Badge>
               ) : (
                 <Badge
@@ -221,12 +297,23 @@ function PlatformCard({
         </CardHeader>
 
         <CardContent className="space-y-3">
+          <Notice notice={notice} />
+          {unreachable && (
+            <p className="text-xs text-amber-600 dark:text-amber-400">
+              Webhook transport is selected, but service.public_base_url is
+              not set. Set an HTTPS public URL to receive messages, or
+              reconnect with polling.
+            </p>
+          )}
           {/* Connected state */}
           {isConfigured && !expanded && (
             <div className="flex items-center justify-between">
               <span className="text-xs text-muted-foreground">
                 {status?.registered_chats ?? 0} registered chat
                 {(status?.registered_chats ?? 0) !== 1 ? "s" : ""}
+                {transport && transport !== "unconfigured"
+                  ? ` · ${transport}`
+                  : ""}
               </span>
               <div className="flex gap-2">
                 <Button
@@ -240,10 +327,12 @@ function PlatformCard({
                 <Button
                   variant="ghost"
                   size="sm"
-                  onClick={() => onRemove(config.id)}
+                  onClick={handleRemove}
+                  disabled={removing}
                   className="text-red-500 dark:text-red-400 hover:text-red-600 dark:hover:text-red-300 text-xs"
                 >
-                  <Trash2 className="h-3 w-3 mr-1" /> Remove
+                  <Trash2 className="h-3 w-3 mr-1" />
+                  {removing ? "Removing..." : "Remove"}
                 </Button>
               </div>
             </div>
@@ -317,7 +406,9 @@ function PlatformCard({
                   onClick={handleSetup}
                   disabled={
                     saving ||
-                    config.fields.some((f) => !fieldValues[f.key]?.trim())
+                    config.fields.some(
+                      (f) => !f.optional && !fieldValues[f.key]?.trim(),
+                    )
                   }
                   className="bg-gradient-to-br from-brand-2 via-brand to-brand-3 hover:brightness-110"
                   size="sm"
@@ -363,7 +454,10 @@ export default function MessagingPage() {
   const [testModal, setTestModal] = useState<string | null>(null);
   const [testChatId, setTestChatId] = useState("");
   const [testSending, setTestSending] = useState(false);
-  const [testResult, setTestResult] = useState<string | null>(null);
+  const [testResult, setTestResult] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -386,28 +480,78 @@ export default function MessagingPage() {
   const handleSetup = async (
     platformId: string,
     fields: Record<string, string>,
-  ) => {
+  ): Promise<ActionResult> => {
     try {
       const res = await apiFetch(`/api/messaging/${platformId}/setup`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(fields),
       });
-      const data = await res.json();
-      if (data.ok) {
-        await loadStatus();
+      const data = (await res.json().catch(() => null)) as JsonBody | null;
+      if (!res.ok || data?.ok === false) {
+        return {
+          ok: false,
+          error: apiError(data, `Setup failed (HTTP ${res.status}).`),
+        };
       }
+      await loadStatus();
+      if (platformId === "telegram") {
+        const transport = data?.transport || "polling";
+        if (data?.webhook_set && data?.webhook_url) {
+          return {
+            ok: true,
+            message: `Telegram connected with webhook ${data.webhook_url}.`,
+          };
+        }
+        return {
+          ok: true,
+          message: `Telegram connected using ${transport}.`,
+        };
+      }
+      if (platformId === "whatsapp") {
+        const hookUrl =
+          data?.webhook_url || "/api/messaging/whatsapp/webhook";
+        return {
+          ok: true,
+          message: `WhatsApp connected. Webhook URL: ${hookUrl}.`,
+        };
+      }
+      const hookUrl = data?.webhook_url || fields.webhook_url;
+      const secret =
+        typeof data?.secret === "string" && data.secret
+          ? ` Signing secret (shown once): ${data.secret}`
+          : "";
+      return {
+        ok: true,
+        message: `Webhook connected: ${hookUrl}.${secret}`,
+      };
     } catch (err) {
-      console.error("Setup failed:", err);
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : "Setup failed.",
+      };
     }
   };
 
-  const handleRemove = async (platformId: string) => {
+  const handleRemove = async (platformId: string): Promise<ActionResult> => {
     try {
-      await apiFetch(`/api/messaging/${platformId}`, { method: "DELETE" });
+      const res = await apiFetch(`/api/messaging/${platformId}`, {
+        method: "DELETE",
+      });
+      const data = (await res.json().catch(() => null)) as JsonBody | null;
+      if (!res.ok || data?.ok === false) {
+        return {
+          ok: false,
+          error: apiError(data, `Remove failed (HTTP ${res.status}).`),
+        };
+      }
       await loadStatus();
+      return { ok: true };
     } catch (err) {
-      console.error("Remove failed:", err);
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : "Remove failed.",
+      };
     }
   };
 
@@ -431,10 +575,20 @@ export default function MessagingPage() {
           text: "🤖 UnboundCode Test — Your messaging integration is working!",
         }),
       });
-      const data = await res.json();
-      setTestResult(data.ok ? "success" : "failed");
-    } catch {
-      setTestResult("failed");
+      const data = (await res.json().catch(() => null)) as JsonBody | null;
+      if (res.ok && data?.ok) {
+        setTestResult({ ok: true, text: "Message sent successfully!" });
+      } else {
+        setTestResult({
+          ok: false,
+          text: apiError(data, "Failed to send. Check your config."),
+        });
+      }
+    } catch (err) {
+      setTestResult({
+        ok: false,
+        text: err instanceof Error ? err.message : "Failed to send. Check your config.",
+      });
     } finally {
       setTestSending(false);
     }
@@ -500,6 +654,23 @@ export default function MessagingPage() {
               </CardContent>
             </Card>
           </motion.div>
+
+          {status?.last_error ? (
+            <Notice
+              notice={{
+                kind: "error",
+                text: `Messaging error: ${status.last_error}`,
+              }}
+            />
+          ) : null}
+          {status && status.public_base_url === false ? (
+            <Notice
+              notice={{
+                kind: "error",
+                text: "Webhook delivery needs service.public_base_url set to an HTTPS URL.",
+              }}
+            />
+          ) : null}
 
           {/* Platform Cards */}
           {PLATFORMS.map((platform) => (
@@ -584,9 +755,10 @@ export default function MessagingPage() {
           <Notice
             notice={
               testResult
-                ? testResult === "success"
-                  ? { kind: "success", text: "Message sent successfully!" }
-                  : { kind: "error", text: "Failed to send. Check your config." }
+                ? {
+                    kind: testResult.ok ? "success" : "error",
+                    text: testResult.text,
+                  }
                 : null
             }
           />

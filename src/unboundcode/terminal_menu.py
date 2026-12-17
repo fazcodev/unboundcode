@@ -282,11 +282,18 @@ def render_menu(state: MenuState) -> Group:
     )
 
 
+DeleteResult = Sequence[MenuItem] | tuple[Sequence[MenuItem], str] | None
+
+
 def _delete_row(
     state: MenuState,
-    on_delete: Callable[[str], Sequence[MenuItem] | None],
+    on_delete: Callable[[str], DeleteResult],
 ) -> MenuState:
-    """Delete the highlighted row and redraw the rows the callback returns."""
+    """Delete the highlighted row and redraw the rows the callback returns.
+
+    The callback may also return a short notice shown under the title, so a
+    refusal or a delete result is visible inside the open picker.
+    """
 
     rows = filtered_items(state)
     if not rows or state.index >= len(rows):
@@ -294,10 +301,22 @@ def _delete_row(
     row = rows[state.index]
     if not row.selectable:
         return state
-    updated = on_delete(row.value)
-    if updated is None:
+    outcome = on_delete(row.value)
+    if outcome is None:
         return state
-    return _clamp(replace(state, items=tuple(updated)))
+    notice = ""
+    if (
+        isinstance(outcome, tuple)
+        and len(outcome) == 2
+        and isinstance(outcome[1], str)
+    ):
+        updated, notice = outcome
+    else:
+        updated = outcome
+    new_state = _clamp(replace(state, items=tuple(updated)))
+    if notice:
+        new_state = replace(new_state, notice=notice)
+    return new_state
 
 
 def _interactive() -> bool:
@@ -420,7 +439,7 @@ def pick(
     allow_custom: bool = False,
     custom_note: str = "custom value",
     hint: str = "",
-    on_delete: Callable[[str], Sequence[MenuItem] | None] | None = None,
+    on_delete: Callable[[str], DeleteResult] | None = None,
     stop: threading.Event | None = None,
 ) -> str | None:
     """Let the user choose with arrow keys; return the value or ``None``.

@@ -439,49 +439,61 @@ def run_decision_menu(console: Console) -> dict[str, Any]:
         console.print(render_menu(state, status=status))
         return status
 
-    initial = (state.model, set(state.stages))
-    while True:
-        action: str | None = None
-        while not state.done and not state.cancelled:
-            with Live(
-                render_menu(state, status=status),
-                console=console,
-                auto_refresh=False,
-                transient=True,
-            ) as live:
-                state, action = reduce_menu_key(state, _read_key())
-                live.update(render_menu(state, status=status), refresh=True)
-            if action == "key":
-                state = _prompt_key(console, state)
-            elif action == "custom":
-                state = _prompt_custom(console, state)
-            elif action == "test":
-                state = _run_test(console, state)
-        if state.done:
-            try:
-                result = decision_settings.update(
-                    state.model, sorted(state.stages), confirm_model=True
-                )
-            except Exception as error:  # noqa: BLE001 - stay in the menu
-                state = replace(state, done=False, message=str(error))
-                continue
-            console.print(
-                f"Decision model: {result['model'] or 'off'} | "
-                f"stages {', '.join(result['stages']) or 'none'}"
-            )
-            return result
-        changed = (state.model, set(state.stages)) != initial
-        if changed:
-            from rich.prompt import Confirm
+    from unboundcode.agent.terminal_frame import suspended_frame
 
-            if not Confirm.ask("Discard changes?", default=False):
-                state = replace(state, cancelled=False)
-                continue
-        # A key is stored as soon as it is entered (Key row), so do not claim that
-        # nothing was saved; only the model and stage changes were discarded.
-        if changed:
-            console.print("Unsaved model and stage changes were discarded.")
-        return status
+    initial = (state.model, set(state.stages))
+    result: dict[str, Any] | None = None
+    message = ""
+    # Keep the Live menu, raw-key prompts, and confirmations on the frame's
+    # screen while they run; print the final outcome after resume so it lands
+    # in the chat instead of disappearing.
+    with suspended_frame():
+        while result is None:
+            action: str | None = None
+            while not state.done and not state.cancelled:
+                with Live(
+                    render_menu(state, status=status),
+                    console=console,
+                    auto_refresh=False,
+                    transient=True,
+                ) as live:
+                    state, action = reduce_menu_key(state, _read_key())
+                    live.update(render_menu(state, status=status), refresh=True)
+                if action == "key":
+                    state = _prompt_key(console, state)
+                elif action == "custom":
+                    state = _prompt_custom(console, state)
+                elif action == "test":
+                    state = _run_test(console, state)
+            if state.done:
+                try:
+                    result = decision_settings.update(
+                        state.model, sorted(state.stages), confirm_model=True
+                    )
+                except Exception as error:  # noqa: BLE001 - stay in the menu
+                    state = replace(state, done=False, message=str(error))
+                    continue
+                message = (
+                    f"Decision model: {result['model'] or 'off'} | "
+                    f"stages {', '.join(result['stages']) or 'none'}"
+                )
+                break
+            changed = (state.model, set(state.stages)) != initial
+            if changed:
+                from rich.prompt import Confirm
+
+                if not Confirm.ask("Discard changes?", default=False):
+                    state = replace(state, cancelled=False)
+                    continue
+                # A key is stored as soon as it is entered (Key row), so do not
+                # claim that nothing was saved; only the model and stage changes
+                # were discarded.
+                message = "Unsaved model and stage changes were discarded."
+            result = status
+            break
+    if message:
+        console.print(message)
+    return result if result is not None else status
 
 
 def _read_key() -> str:

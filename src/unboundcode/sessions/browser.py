@@ -3,8 +3,9 @@
 Sessions are grouped by the project directory recorded in each session's meta
 line, newest activity first. Grouping reuses the arrow-key terminal picker: a
 project heading is a non-selectable row, so the highlight and Enter only ever
-land on a session. Deleting asks for a second, explicit choice and refuses the
-session that is currently running.
+land on a session. Deleting refreshes the list from disk, refuses the session
+that is currently running and any session open in another live terminal, and
+reports what remains.
 """
 
 from __future__ import annotations
@@ -20,10 +21,35 @@ from typing import Any
 from rich.console import Console
 from rich.table import Table
 
-from unboundcode.sessions.manager import SessionStore
+from unboundcode.sessions.manager import SessionKey, SessionStore
+from unboundcode.sessions.open_lock import open_holder
 from unboundcode.terminal_menu import MenuItem, pick
 
 NO_PROJECT = "(no project recorded)"
+
+
+def _key_text(value: Any) -> str:
+    """Canonical session-key text; a bare id belongs to the chat agent."""
+
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    if text.startswith("agent:"):
+        return text
+    return f"agent:unboundcode:{text}"
+
+
+def _count_sessions(store: SessionStore) -> int:
+    try:
+        return sum(
+            1
+            for path in store.sessions_dir.glob("*.jsonl")
+            if path.is_file()
+        )
+    except OSError:
+        return 0
 
 
 def collect_rows(
@@ -42,9 +68,6 @@ def collect_rows(
     except Exception:  # noqa: BLE001 - a corrupt store must not hide sessions
         pass
     rows = store.list_sessions(limit=max(1, limit))
-    from unboundcode.sessions.manager import SessionKey
-    from unboundcode.sessions.open_lock import open_holder
-
     for row in rows:
         try:
             records = attachments.for_session(row["key"])
@@ -194,8 +217,10 @@ def run_session_browser(
 ) -> str | None:
     """Browse sessions; Enter returns the highlighted key, Delete removes it.
 
-    The session that is currently running is never deleted. Deleting redraws
-    the list in place, so there is no second confirmation menu.
+    The session that is currently running and any session open in another live
+    terminal are never deleted. Deleting refreshes the rows from disk, so the
+    page fills with the next saved session instead of looking empty while
+    sessions still exist.
     """
 
     store = store or SessionStore()
@@ -203,28 +228,89 @@ def run_session_browser(
     if not rows:
         console.print("[dim]No saved sessions.[/dim]")
         return None
+    total = _count_sessions(store)
     by_key = {str(row["key"]): row for row in rows}
+    raw_current = str(current_key).strip() if current_key else ""
+    protected = _key_text(current_key)
 
-    def delete(value: str) -> list[MenuItem]:
+    def is_current(value: str, row: dict[str, Any]) -> bool:
+        if not raw_current:
+            return False
+        if _key_text(value) == protected:
+            return True
+        # A caller that passes only the conversation id still protects the
+        # row that carries that id, whatever agent prefix it has.
+        return ":" not in raw_current and str(row.get("session_id") or "") == raw_current
+
+    title = "Sessions (grouped by project)"
+    if total > len(rows):
+        title = f"{title} · {len(rows)} of {total}"
+
+    def items() -> list[MenuItem]:
+        return session_items(rows)
+
+    def refresh() -> str | None:
+        nonlocal rows, total, by_key
+        try:
+            fresh = collect_rows(limit, store=store)
+        except Exception as error:  # noqa: BLE001 - keep the picker alive
+            return str(error)
+        rows = fresh
+        total = _count_sessions(store)
+        by_key = {str(row["key"]): row for row in rows}
+        return None
+
+    def delete(value: str) -> tuple[list[MenuItem], str]:
         row = by_key.get(value)
-        if current_key and value == current_key:
-            console.print(
-                "[yellow]You are in this session; it cannot be deleted.[/yellow]"
+        if row is None:
+            refresh()
+            return items(), f"Session {value} was already gone."
+        session_id = row.get("session_id") or value
+        if is_current(value, row):
+            return items(), "You are in this session; it cannot be deleted."
+        try:
+            key = SessionKey.parse(value)
+        except ValueError:
+            return items(), f"Session {value} was already gone."
+        try:
+            holder = open_holder(store.sessions_dir, key)
+        except Exception:  # noqa: BLE001 - open state is advisory here
+            holder = None
+        if holder is not None:
+            pid = holder.get("pid")
+            where = f" (pid {pid})" if pid else ""
+            return (
+                items(),
+                f"Session {session_id} is open in another terminal{where}; "
+                "close it first.",
             )
-        elif row is not None and store.delete(value):
-            by_key.pop(value, None)
-            console.print(
-                f"[green]Deleted session {row.get('session_id')}.[/green]"
+        try:
+            deleted = store.delete(value)
+        except OSError as error:
+            return items(), f"Could not delete session {session_id}: {error}"
+        if not deleted:
+            refresh()
+            return items(), f"Session {session_id} was already gone."
+        # Drop the deleted row before refreshing so even a failed refresh
+        # never shows it again.
+        rows[:] = [item for item in rows if str(item["key"]) != value]
+        by_key.pop(value, None)
+        error = refresh()
+        if error:
+            return (
+                items(),
+                f"Deleted session {session_id}, but the list did not refresh: "
+                f"{error}",
             )
-        else:
-            console.print(f"[yellow]Session {value} was already gone.[/yellow]")
-        return session_items(list(by_key.values()))
+        count = total
+        noun = "session" if count == 1 else "sessions"
+        return items(), f"Deleted session {session_id}. {count} saved {noun} left."
 
     try:
         picked = pick(
             console,
-            "Sessions (grouped by project)",
-            session_items(rows),
+            title,
+            items(),
             searchable=True,
             hint="↑/↓ choose    Enter open    Del delete    Esc cancel",
             on_delete=delete,
